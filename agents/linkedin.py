@@ -38,6 +38,8 @@ def _linkedin_playwright_disconnect(exc: BaseException) -> bool:
 
 LINKEDIN_TARGET_JOBS = 2000
 LINKEDIN_MAX_PAGES = 50
+# LinkedIn ``search-results`` offset step between pages (typical page size).
+LINKEDIN_SEARCH_RESULTS_PAGE_STRIDE = 25
 CONSECUTIVE_STALE_PAGES = 3
 # Legacy ``/jobs/search/`` lazy list: many scrolls + stall stop. Ignored for
 # ``/jobs/search-results/`` (single parse, no scroll — see ``scroll_and_parse_page``).
@@ -324,6 +326,27 @@ def _linkedin_jobs_search_url_page_one(url: str) -> str:
         return urlunparse((p.scheme, p.netloc, p.path, p.params, new_query, p.fragment))
     except Exception:
         return url
+
+
+def _linkedin_search_results_url_with_start(base_url: str, start: int) -> str:
+    """Build ``/jobs/search-results/`` URL with ``start`` offset (no Next-button navigation)."""
+    try:
+        from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+
+        p = urlparse(base_url)
+        if "linkedin.com" not in (p.netloc or "").lower():
+            return base_url
+        path_lower = (p.path or "").lower()
+        if "search-results" not in path_lower:
+            return base_url
+        q = parse_qs(p.query, keep_blank_values=True)
+        for key in ("currentJobId", "currentPage"):
+            q.pop(key, None)
+        q["start"] = [str(max(0, int(start)))]
+        new_query = urlencode(q, doseq=True)
+        return urlunparse((p.scheme, p.netloc, p.path, p.params, new_query, p.fragment))
+    except Exception:
+        return base_url
 
 
 def _linkedin_list_merge_key(job: dict[str, Any]) -> str:
@@ -2094,17 +2117,44 @@ async def _collect_jobs_for_combo(
                     )
                     break
                 if page_idx < LINKEDIN_MAX_PAGES:
-                    if not await _click_next_jobs_page(page, page_idx + 1):
-                        await _notify_status(
-                            status_callback,
-                            "LinkedIn: no further pages (or next disabled).",
+                    if "search-results" in (url or "").lower():
+                        next_start = page_idx * LINKEDIN_SEARCH_RESULTS_PAGE_STRIDE
+                        next_url = _linkedin_search_results_url_with_start(url, next_start)
+                        logger.info(
+                            "LinkedIn search-results: direct pagination goto start=%s",
+                            next_start,
                         )
-                        break
-                    await asyncio.sleep(_POST_PAGE_NAV_SLEEP_SEC)
-                    try:
-                        await _linkedin_wait_for_job_cards(page, timeout=20_000)
-                    except PlaywrightTimeoutError:
-                        logger.debug("job cards after pagination wait timeout")
+                        try:
+                            await page.goto(
+                                next_url,
+                                wait_until="domcontentloaded",
+                                timeout=90_000,
+                            )
+                            await _wait_after_navigation(page)
+                        except Exception as e:
+                            logger.warning(
+                                "LinkedIn search-results goto failed start=%s: %s",
+                                next_start,
+                                e,
+                            )
+                            await _notify_status(
+                                status_callback,
+                                f"LinkedIn: could not load results at start={next_start}.",
+                            )
+                            break
+                        await asyncio.sleep(_POST_PAGE_NAV_SLEEP_SEC)
+                    else:
+                        if not await _click_next_jobs_page(page, page_idx + 1):
+                            await _notify_status(
+                                status_callback,
+                                "LinkedIn: no further pages (or next disabled).",
+                            )
+                            break
+                        await asyncio.sleep(_POST_PAGE_NAV_SLEEP_SEC)
+                        try:
+                            await _linkedin_wait_for_job_cards(page, timeout=20_000)
+                        except PlaywrightTimeoutError:
+                            logger.debug("job cards after pagination wait timeout")
         else:
             abort, _ = await process_jobs_on_current_page(1)
             if abort:
