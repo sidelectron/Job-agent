@@ -39,62 +39,107 @@ def _linkedin_playwright_disconnect(exc: BaseException) -> bool:
 LINKEDIN_TARGET_JOBS = 2000
 LINKEDIN_MAX_PAGES = 50
 CONSECUTIVE_STALE_PAGES = 3
-# Virtualized list: need many scrolls; stop only after several no-growth passes.
+# Legacy ``/jobs/search/`` lazy list: many scrolls + stall stop. Ignored for
+# ``/jobs/search-results/`` (single parse, no scroll — see ``scroll_and_parse_page``).
 _SCROLL_CYCLES_PER_PAGE = 24
 _SCROLL_STALL_BEFORE_STOP = 4
 _SCROLL_CYCLES_GUEST = 24
 _POST_PAGE_NAV_SLEEP_SEC = 1.2
 
+# ``/jobs/search-results/`` (2025+): cards are ``div[data-display-contents]`` with a Dismiss
+# control; no per-card ``/jobs/view/`` links. ``:has(button...)`` narrows to real job rows
+# (many unrelated nodes also use data-display-contents).
 JOB_CARD_SELECTOR = (
-    "li.jobs-search-results__list-item, "
-    "ul.jobs-search__results-list li, "
-    ".scaffold-layout__list-container li"
+    'div[data-display-contents="true"]:has(button[aria-label^="Dismiss"])'
 )
 
-_SCROLL_JS = """
-() => {
-  const sels = [
-    '.jobs-search-results-list',
-    '.scaffold-layout__list',
-    '.jobs-search-results__list',
-    '[class*="jobs-search-results"]',
-    '.scaffold-layout__list-container'
-  ];
-  for (const sel of sels) {
-    const el = document.querySelector(sel);
-    if (el && el.scrollHeight > el.clientHeight + 40) {
-      el.scrollTo(0, el.scrollHeight);
-      return sel;
+# Pick the tall scrollable div that actually holds job cards (no LinkedIn class names).
+_LINKEDIN_JOBS_SCROLL_PICK_JS = """() => {
+  const candidates = Array.from(document.querySelectorAll('div')).filter(d => {
+    const s = getComputedStyle(d);
+    return (s.overflowY === 'auto' || s.overflowY === 'scroll') && d.scrollHeight > 2000;
+  });
+  let best = null;
+  let bestN = -1;
+  for (const el of candidates) {
+    const n = el.querySelectorAll('button[aria-label^="Dismiss"]').length;
+    if (n > bestN) {
+      bestN = n;
+      best = el;
     }
   }
+  return best || candidates[0] || null;
+}"""
+
+_SCROLL_JS = f"""
+() => {{
+  const pick = {_LINKEDIN_JOBS_SCROLL_PICK_JS};
+  const el = pick();
+  if (el && el.scrollHeight > el.clientHeight + 40) {{
+    el.scrollTo(0, el.scrollHeight);
+    return 'dynamic';
+  }}
   window.scrollTo(0, document.body.scrollHeight);
   return 'window';
-}
+}}
 """
 
 # Incremental scroll — virtualized lists often need many small steps, not one jump to bottom.
-_SCROLL_JS_STEP = """
-() => {
+_SCROLL_JS_STEP = f"""
+() => {{
   const step = 520;
-  const sels = [
-    '.jobs-search-results-list',
-    '.scaffold-layout__list',
-    '.jobs-search-results__list',
-    '[class*="jobs-search-results"]',
-    '.scaffold-layout__list-container',
-    '.scaffold-layout__list-inner'
-  ];
-  for (const sel of sels) {
-    const el = document.querySelector(sel);
-    if (el && el.scrollHeight > el.clientHeight + 30) {
-      el.scrollBy({ top: step, behavior: 'instant' });
-      return 'step:' + sel;
-    }
-  }
-  window.scrollBy({ top: step, behavior: 'instant' });
+  const pick = {_LINKEDIN_JOBS_SCROLL_PICK_JS};
+  const el = pick();
+  if (el && el.scrollHeight > el.clientHeight + 30) {{
+    el.scrollBy({{ top: step, behavior: 'instant' }});
+    return 'dynamic-step';
+  }}
+  window.scrollBy({{ top: step, behavior: 'instant' }});
   return 'window-step';
-}
+}}
 """
+
+
+async def _page_html_safe(page: Any, *, wait_network_idle: bool = False) -> str:
+    """Wait for DOM settle, then ``page.content()``; retry if LinkedIn is still navigating."""
+    last: BaseException | None = None
+    for attempt in range(8):
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=15_000)
+        except PlaywrightTimeoutError:
+            pass
+        if wait_network_idle:
+            try:
+                await page.wait_for_load_state("networkidle", timeout=35_000)
+            except PlaywrightTimeoutError:
+                logger.debug("LinkedIn: networkidle timeout before page.content()")
+        try:
+            return await page.content()
+        except Exception as e:
+            last = e
+            em = str(e).lower()
+            if "navigating" in em or "changing the content" in em:
+                await asyncio.sleep(0.25 + attempt * 0.25)
+                continue
+            raise
+    if last:
+        raise last
+    raise RuntimeError("LinkedIn: could not read page HTML")
+
+
+async def _linkedin_log_job_card_locator(page: Any, context: str) -> None:
+    try:
+        n = await page.locator(JOB_CARD_SELECTOR).count()
+        head = JOB_CARD_SELECTOR[:220] + ("…" if len(JOB_CARD_SELECTOR) > 220 else "")
+        logger.info(
+            "LinkedIn [%s] JOB_CARD_SELECTOR → %s node(s); (truncated) %s",
+            context,
+            n,
+            head,
+        )
+    except Exception as e:
+        logger.debug("LinkedIn job-card locator count failed [%s]: %s", context, e)
+
 
 _PARSE_DEBUG_HTML_PREFIX = 2000
 
@@ -178,6 +223,21 @@ def _experience_f_e_param(experience: str) -> str | None:
     return None
 
 
+# LinkedIn ``geoId`` is a stable place filter; free-text ``location=`` is resolved loosely and
+# tends to personalize results more than ``geoId``.
+_LINKEDIN_GEO_IDS: dict[str, str] = {
+    "united states": "103644278",
+    "new york": "105080838",
+    "san francisco": "102277331",
+    "los angeles": "102448103",
+    "chicago": "103112676",
+    "seattle": "104116203",
+    "austin": "104472866",
+    "boston": "100743953",
+    "remote": "92000000",
+}
+
+
 def _search_url(
     role: str,
     location: str,
@@ -194,12 +254,16 @@ def _search_url(
         f"{_experience_prefix(exp) if use_level_in_keywords else ''}{(role or '').strip()}"
     ).strip()
     k = quote_plus(kw)
-    loc = quote_plus((location or "").strip())
+    loc_key = re.sub(r"\s+", " ", (location or "").strip().lower())
+    geo_id = _LINKEDIN_GEO_IDS.get(loc_key)
+    loc_part = (
+        f"geoId={geo_id}" if geo_id else f"location={quote_plus((location or '').strip())}"
+    )
     # f_TPR: r86400 = last 24 hours, r604800 = last week (LinkedIn filter)
     tpr = "r604800" if bool((app_cfg or {}).get("linkedin_posted_past_week")) else "r86400"
     parts = [
         f"keywords={k}",
-        f"location={loc}",
+        loc_part,
         f"f_TPR={tpr}",
         f"f_JT={quote_plus(','.join(jt_codes))}",
     ]
@@ -207,7 +271,104 @@ def _search_url(
         fe = _experience_f_e_param(exp)
         if fe:
             parts.append(f"f_E={fe}")
-    return "https://www.linkedin.com/jobs/search/?" + "&".join(parts)
+    parts.append("origin=JOB_SEARCH_PAGE_JOB_FILTER")
+    parts.extend(["start=0", "refresh=true"])
+    return "https://www.linkedin.com/jobs/search-results/?" + "&".join(parts)
+
+
+def _linkedin_jobs_search_url_page_one(url: str) -> str:
+    """Normalize LinkedIn job search URLs so reused tabs do not keep stale ``start`` / deep links."""
+    try:
+        from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+
+        p = urlparse(url)
+        if "linkedin.com" not in (p.netloc or "").lower():
+            return url
+        path_lower = (p.path or "").lower()
+        if "/jobs/search" not in path_lower:
+            return url
+        q = parse_qs(p.query, keep_blank_values=True)
+        for key in ("start", "currentJobId", "currentPage"):
+            q.pop(key, None)
+        q["start"] = ["0"]
+        new_query = urlencode(q, doseq=True)
+        return urlunparse((p.scheme, p.netloc, p.path, p.params, new_query, p.fragment))
+    except Exception:
+        return url
+
+
+def _linkedin_list_merge_key(job: dict[str, Any]) -> str:
+    """Dedupe scroll batches: canonical job URL when present, else title+company+location."""
+    u = str(job.get("url") or "").strip()
+    if u:
+        return u
+    t = str(job.get("title") or "").strip()
+    c = str(job.get("company") or "").strip()
+    loc = str(job.get("location") or "").strip()
+    return f"\x00list::{t}\x1f{c}\x1f{loc}"
+
+
+def _linkedin_job_id_from_browser_location(url: str) -> str:
+    """``currentJobId`` in query or ``/jobs/view/ID`` after opening a list card."""
+    u = url or ""
+    m = re.search(r"currentJobId=(\d+)", u, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"/jobs/view/(\d+)", u, re.I)
+    return m.group(1) if m else ""
+
+
+def _linkedin_canonical_view_url(job_id: str) -> str:
+    jid = (job_id or "").strip()
+    if not jid.isdigit():
+        return ""
+    return f"https://www.linkedin.com/jobs/view/{jid}/"
+
+
+def _norm_title_click(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+
+def _linkedin_dom_title_matches_list_title(dom_title: str, list_title: str) -> bool:
+    a = _norm_title_click(dom_title)
+    b = _norm_title_click(list_title)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(b) >= 12 and (b in a or a in b):
+        return True
+    if len(a) >= 12 and (a in b or b in a):
+        return True
+    return a[:48] == b[:48]
+
+
+async def _linkedin_resolve_job_url_after_open(page: Any) -> tuple[str, str]:
+    """Poll location bar (or detail panel apply link) for job id after opening a list row."""
+    for _ in range(30):
+        jid = _linkedin_job_id_from_browser_location(page.url)
+        if jid:
+            return _linkedin_canonical_view_url(jid), jid
+        try:
+            href = await page.evaluate(
+                """() => {
+              const root = document.querySelector(
+                '.jobs-details, .jobs-search__job-details, ' +
+                '[class*="jobs-details"], section[class*="job-details"]'
+              ) || document.body;
+              const a = root.querySelector('a[href*="/jobs/view/"]');
+              return a ? (a.getAttribute('href') || '') : '';
+            }"""
+            )
+            if isinstance(href, str) and "/jobs/view/" in href:
+                m = re.search(r"/jobs/view/(\d+)", href, re.I)
+                if m:
+                    jid = m.group(1)
+                    return _linkedin_canonical_view_url(jid), jid
+        except Exception:
+            pass
+        await page.wait_for_timeout(120)
+    return "", ""
 
 
 def _filter_linkedin_apply_preference(
@@ -533,25 +694,116 @@ async def _extract_right_panel_detail(page: Any) -> dict[str, str]:
     return out
 
 
-async def _click_job_in_results_list(page: Any, job_id: str, job_url: str) -> bool:
-    """Click the left-panel card link for this job so the right panel updates."""
-    jid = (job_id or "").strip()
-    if jid:
-        sel = f'a[href*="/jobs/view/{jid}"]'
-    else:
-        m = re.search(r"/jobs/view/(\d+)", job_url or "", re.I)
-        if not m:
-            return False
-        sel = f'a[href*="/jobs/view/{m.group(1)}"]'
+async def _click_linkedin_display_card_body(page: Any, card: Any) -> bool:
+    """
+    Click the job row without hitting the top-right Dismiss control: use the card's
+    bounding box (left-of-center, mid-height) or a safe in-element offset.
+    """
     try:
-        loc = page.locator(sel).first
-        if await loc.count() == 0:
-            return False
-        await loc.click(timeout=15_000)
+        box = await card.bounding_box()
+        if box and box.get("width", 0) > 16 and box.get("height", 0) > 16:
+            w = float(box["width"])
+            h = float(box["height"])
+            x = float(box["x"]) + min(56.0, w * 0.25)
+            y = float(box["y"]) + h * 0.42
+            await page.mouse.click(x, y)
+            return True
+        await card.click(timeout=15_000, position={"x": 28, "y": 48})
         return True
     except Exception:
-        logger.debug("LinkedIn click job card failed sel=%s", sel, exc_info=True)
+        logger.debug("LinkedIn display-contents card body click failed", exc_info=True)
         return False
+
+
+async def _click_job_in_results_list(
+    page: Any,
+    job_id: str,
+    job_url: str,
+    list_title: str = "",
+    *,
+    list_dom_index: int | None = None,
+) -> bool:
+    """
+    Open the left-panel job row.
+
+    ``/jobs/search-results/`` list rows have no ``<a href="/jobs/view/">`` — use
+    ``list_dom_index`` (same order as ``JOB_CARD_SELECTOR`` / parser) when present.
+    Legacy layouts: click the job link when href/id are known, else match title on cards.
+    """
+    if list_dom_index is not None and list_dom_index >= 0:
+        try:
+            cards = page.locator(JOB_CARD_SELECTOR)
+            n = await cards.count()
+            if list_dom_index < n:
+                return await _click_linkedin_display_card_body(
+                    page, cards.nth(list_dom_index)
+                )
+            logger.debug(
+                "LinkedIn list_dom_index %s out of range (only %s cards)",
+                list_dom_index,
+                n,
+            )
+        except Exception:
+            logger.debug("LinkedIn index card click failed", exc_info=True)
+
+    jid = (job_id or "").strip()
+    jurl = (job_url or "").strip()
+    if jid:
+        sel = f'a[href*="/jobs/view/{jid}"]'
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0:
+                await loc.click(timeout=15_000)
+                return True
+        except Exception:
+            logger.debug("LinkedIn click job card failed sel=%s", sel, exc_info=True)
+    m = re.search(r"/jobs/view/(\d+)", jurl, re.I)
+    if m:
+        sel = f'a[href*="/jobs/view/{m.group(1)}"]'
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0:
+                await loc.click(timeout=15_000)
+                return True
+        except Exception:
+            logger.debug("LinkedIn click job card failed sel=%s", sel, exc_info=True)
+
+    lt = (list_title or "").strip()
+    if not lt:
+        return False
+    try:
+        cards = page.locator(JOB_CARD_SELECTOR)
+        n = await cards.count()
+        for i in range(n):
+            card = cards.nth(i)
+            first_p = card.locator("p").first
+            if await first_p.count() == 0:
+                continue
+            try:
+                t = (await first_p.inner_text()).strip()
+            except Exception:
+                continue
+            if _linkedin_dom_title_matches_list_title(t, lt):
+                return await _click_linkedin_display_card_body(page, card)
+        prefix = "Dismiss "
+        for i in range(n):
+            card = cards.nth(i)
+            db = card.locator('button[aria-label^="Dismiss "]').first
+            if await db.count() == 0:
+                continue
+            try:
+                aria = (await db.get_attribute("aria-label") or "").strip()
+            except Exception:
+                continue
+            if not aria.startswith(prefix):
+                continue
+            dismiss_title = aria[len(prefix) :].strip()
+            if not _linkedin_dom_title_matches_list_title(dismiss_title, lt):
+                continue
+            return await _click_linkedin_display_card_body(page, card)
+    except Exception:
+        logger.debug("LinkedIn click display-contents card failed", exc_info=True)
+    return False
 
 
 async def _wait_right_panel_after_click(page: Any, prev_title: str) -> None:
@@ -695,7 +947,7 @@ async def _wait_post_login(page: Any, status_callback: Any, *, phase: str) -> bo
         for _ in range(90):
             await asyncio.sleep(2.0)
             u = (page.url or "").lower()
-            html = await page.content()
+            html = await _page_html_safe(page, wait_network_idle=False)
             if "/checkpoint" not in u and "/login" not in u and not _is_login_wall(html, page.url):
                 await _notify_status(status_callback, "LinkedIn: verification step cleared.")
                 return True
@@ -754,7 +1006,7 @@ async def _submit_linkedin_login(
     ok = await _wait_post_login(page, status_callback, phase="login")
     if not ok:
         return False
-    html = await page.content()
+    html = await _page_html_safe(page, wait_network_idle=False)
     pu = page.url
     if _is_login_wall(html, pu):
         await _notify_status(
@@ -781,7 +1033,7 @@ async def _ensure_linkedin_session(
         timeout=90_000,
     )
     await asyncio.sleep(0.8)
-    html = await page.content()
+    html = await _page_html_safe(page, wait_network_idle=False)
     url = page.url
     if not _is_login_wall(html, url):
         await _notify_status(status_callback, "LinkedIn: session already active.")
@@ -821,7 +1073,7 @@ async def _wait_captcha_resolve(page: Any, status_callback: Any) -> bool:
     )
     for _ in range(60):
         await asyncio.sleep(2.0)
-        html = await page.content()
+        html = await _page_html_safe(page, wait_network_idle=False)
         url = page.url
         if _is_challenge_or_captcha_url(url):
             continue
@@ -844,6 +1096,29 @@ async def _scroll_list_once(page: Any) -> None:
     LinkedIn job lists are virtualized: scroll last card into view + wheel + step + bottom.
     """
     try:
+        smart = await page.evaluate(
+            f"""() => {{
+  const step = 520;
+  const pick = {_LINKEDIN_JOBS_SCROLL_PICK_JS};
+  const el = pick();
+  if (el && el.scrollHeight > el.clientHeight + 35) {{
+    el.scrollBy({{ top: step, behavior: 'instant' }});
+    return {{
+      used: true,
+      dismissBtns: el.querySelectorAll('button[aria-label^="Dismiss"]').length,
+    }};
+  }}
+  return {{ used: false, dismissBtns: 0 }};
+}}"""
+        )
+        if isinstance(smart, dict) and smart.get("used"):
+            logger.debug(
+                "LinkedIn jobs scroll container step: ~%s list rows in scroller",
+                smart.get("dismissBtns"),
+            )
+    except Exception as e:
+        logger.debug("LinkedIn smart scroll: %s", e)
+    try:
         n = await page.locator(JOB_CARD_SELECTOR).count()
         if n > 0:
             await page.locator(JOB_CARD_SELECTOR).nth(n - 1).scroll_into_view_if_needed(
@@ -853,19 +1128,25 @@ async def _scroll_list_once(page: Any) -> None:
         logger.debug("scroll_into_view last job card: %s", e)
     await asyncio.sleep(0.4)
     try:
-        list_sel = (
-            ".jobs-search-results-list, .scaffold-layout__list, "
-            "[class*='jobs-search-results__list']"
+        rect = await page.evaluate(
+            f"""() => {{
+  const pick = {_LINKEDIN_JOBS_SCROLL_PICK_JS};
+  const el = pick();
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  return {{ x: r.x, y: r.y, w: r.width, h: r.height }};
+}}"""
         )
-        box = page.locator(list_sel).first
-        if await box.count() > 0:
-            b = await box.bounding_box()
-            if b and b.get("width", 0) > 0:
-                await page.mouse.move(
-                    b["x"] + b["width"] / 2,
-                    b["y"] + b["height"] / 2,
-                )
-                await page.mouse.wheel(0, 700)
+        if (
+            isinstance(rect, dict)
+            and rect.get("w", 0) > 0
+            and rect.get("h", 0) > 0
+        ):
+            await page.mouse.move(
+                float(rect["x"]) + float(rect["w"]) / 2,
+                float(rect["y"]) + float(rect["h"]) / 2,
+            )
+            await page.mouse.wheel(0, 700)
     except Exception as e:
         logger.debug("mouse wheel on list: %s", e)
     try:
@@ -882,14 +1163,46 @@ async def _scroll_list_once(page: Any) -> None:
         logger.debug("scroll evaluate: %s", e)
 
 
+async def _linkedin_pagination_scope(page: Any) -> Any:
+    """Prefer pagination inside nav/ul so ``Page N`` does not match unrelated buttons."""
+    sels = (
+        "nav.jobs-search-pagination",
+        "nav[class*='jobs-search-pagination']",
+        "div[class*='jobs-search-pagination']",
+        "ul.artdeco-pagination",
+        "nav.artdeco-pagination",
+    )
+    for sel in sels:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0:
+                return loc
+        except Exception:
+            continue
+    return page
+
+
 async def _pagination_present(page: Any) -> bool:
     """Logged-in jobs search often uses numbered pages instead of infinite scroll."""
+    try:
+        has_page_buttons = await page.evaluate(
+            """() => document.querySelectorAll('button[aria-label*="Page"]').length > 0"""
+        )
+        if has_page_buttons:
+            return True
+    except Exception:
+        logger.debug("LinkedIn pagination: aria Page button probe failed", exc_info=True)
     sels = (
         ".jobs-search-pagination__indicator-button",
         "button.jobs-search-pagination__button--next",
         "button.artdeco-pagination__button--next",
         "nav.jobs-search-pagination",
+        "nav[class*='jobs-search-pagination']",
         "ul.artdeco-pagination",
+        "nav.artdeco-pagination",
+        "[class*='jobs-search-pagination'] button",
+        "button[aria-label^='Page ']",
+        "button[aria-label*='Page ']",
     )
     for sel in sels:
         try:
@@ -903,6 +1216,24 @@ async def _pagination_present(page: Any) -> bool:
 
 async def _linkedin_active_page_number(page: Any) -> int | None:
     """Read current page from the active pagination indicator (aria-label like 'Page 2')."""
+    try:
+        n_js = await page.evaluate(
+            """() => {
+          const btns = document.querySelectorAll('button[aria-label*="Page"]');
+          for (const b of btns) {
+            const cur = b.getAttribute('aria-current');
+            if (cur === 'true' || cur === 'page') {
+              const m = /Page\\s*(\\d+)/i.exec(b.getAttribute('aria-label') || '');
+              if (m) return parseInt(m[1], 10);
+            }
+          }
+          return null;
+        }"""
+        )
+        if isinstance(n_js, int) and n_js >= 1:
+            return n_js
+    except Exception:
+        logger.debug("LinkedIn active page (aria-current) probe failed", exc_info=True)
     try:
         loc = page.locator(
             "button.jobs-search-pagination__indicator-button--active"
@@ -923,6 +1254,45 @@ async def _linkedin_active_page_number(page: Any) -> int | None:
     except Exception:
         logger.debug("linkedin active page parse failed", exc_info=True)
     return None
+
+
+async def _linkedin_click_jobs_pagination_next(page: Any) -> bool:
+    """
+    Advance results by one page using only Next (no numbered ``Page N`` buttons).
+    Works when active page is unreadable (common on ``/jobs/search-results/``).
+    """
+    try:
+        for pat in (
+            re.compile(r"^Next$", re.I),
+            re.compile(r"^Next page$", re.I),
+            re.compile(r"^Go to next page$", re.I),
+        ):
+            loc = page.get_by_role("button", name=pat).first
+            if await loc.count() == 0:
+                continue
+            if await loc.is_disabled():
+                return False
+            await loc.click(timeout=15_000)
+            return True
+    except Exception:
+        logger.debug("LinkedIn pagination Next (get_by_role) failed", exc_info=True)
+    for sel in (
+        'button[aria-label="Next"]',
+        'button[aria-label="Next page"]',
+        'a[aria-label="Next"]',
+        'button[aria-label*="Go to next page"]',
+    ):
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() == 0:
+                continue
+            if await loc.is_disabled():
+                continue
+            await loc.click(timeout=15_000)
+            return True
+        except Exception:
+            continue
+    return False
 
 
 async def _wait_for_pagination_page(
@@ -946,8 +1316,11 @@ async def _wait_for_pagination_page(
 
 async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
     """
-    Go to the given results page (1-based). Prefer:
-    button[aria-label='Page N'] / .jobs-search-pagination__indicator-button, then Next chevron.
+    Go to the given results page (1-based).
+
+    ``/jobs/search-results/``: active page is often unreadable — advance with **Next** only
+    (one click per call from the orchestrator). Legacy ``/jobs/search/``: Page ``N`` buttons
+    and class-based controls first, then Next.
     """
     if target_page < 1:
         return False
@@ -955,9 +1328,41 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
     if before == target_page:
         return True
 
+    sr = "search-results" in (page.url or "").lower()
+    if sr:
+        if before is not None and before > target_page:
+            logger.warning(
+                "LinkedIn pagination: active page %s already past target %s",
+                before,
+                target_page,
+            )
+            return False
+        ok = await _linkedin_click_jobs_pagination_next(page)
+        if not ok:
+            logger.warning(
+                "LinkedIn pagination: Next button not found or disabled (want page %s, was %s)",
+                target_page,
+                before,
+            )
+            return False
+        logger.info(
+            "LinkedIn pagination: clicked Next (search-results, want page %s, read active=%s)",
+            target_page,
+            before,
+        )
+        await _wait_for_pagination_page(page, target_page)
+        await _wait_after_navigation(page)
+        try:
+            await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=20_000)
+        except PlaywrightTimeoutError:
+            logger.debug("job cards after search-results Next wait timeout")
+        return True
+
+    scope = await _linkedin_pagination_scope(page)
+
     # 1) Accessible name "Page N" (matches <button aria-label="Page 2" class="...indicator-button">)
     try:
-        role_btn = page.get_by_role(
+        role_btn = scope.get_by_role(
             "button", name=re.compile(rf"^Page\s+{target_page}\s*$", re.I)
         )
         if await role_btn.count() > 0:
@@ -990,7 +1395,7 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
     )
     for sel in page_selectors:
         try:
-            loc = page.locator(sel).first
+            loc = scope.locator(sel).first
             if await loc.count() == 0:
                 continue
             if await loc.is_disabled():
@@ -1001,7 +1406,7 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
                 sel[:80],
                 before,
             )
-            await page.click(sel, timeout=15_000)
+            await loc.click(timeout=15_000)
             await _wait_for_pagination_page(page, target_page)
             after = await _linkedin_active_page_number(page)
             await _wait_after_navigation(page)
@@ -1018,7 +1423,7 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
 
     # 3) Non-active indicator whose visible text is the page number (ellipsis layout)
     try:
-        loc = page.locator(
+        loc = scope.locator(
             "button.jobs-search-pagination__indicator-button:not("
             ".jobs-search-pagination__indicator-button--active)"
         ).filter(has_text=re.compile(rf"^\s*{target_page}\s*$"))
@@ -1049,10 +1454,11 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
             "button.artdeco-pagination__button--next",
             'button[aria-label="Next"]',
             'button[aria-label="Next page"]',
+            'button[aria-label*="Next"]',
         )
         for sel in next_selectors:
             try:
-                loc = page.locator(sel).first
+                loc = scope.locator(sel).first
                 if await loc.count() == 0:
                     continue
                 if await loc.is_disabled():
@@ -1062,7 +1468,7 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
                     target_page,
                     before,
                 )
-                await page.click(sel, timeout=15_000)
+                await loc.click(timeout=15_000)
                 await _wait_for_pagination_page(page, target_page)
                 after = await _linkedin_active_page_number(page)
                 await _wait_after_navigation(page)
@@ -1100,10 +1506,12 @@ async def _collect_jobs_for_combo(
         title_company_registry if title_company_registry is not None else {}
     )
 
+    url = _linkedin_jobs_search_url_page_one(url)
     await page.goto(url, wait_until="domcontentloaded", timeout=90_000)
     await _wait_after_navigation(page)
 
-    html = await page.content()
+    html = await _page_html_safe(page, wait_network_idle=True)
+    await _linkedin_log_job_card_locator(page, "after initial goto")
     purl = page.url
 
     if _is_login_wall(html, purl):
@@ -1117,7 +1525,8 @@ async def _collect_jobs_for_combo(
             if await _submit_linkedin_login(page, email, password, status_callback):
                 await page.goto(url, wait_until="domcontentloaded", timeout=90_000)
                 await _wait_after_navigation(page)
-                html = await page.content()
+                html = await _page_html_safe(page, wait_network_idle=True)
+                await _linkedin_log_job_card_locator(page, "after login re-goto")
                 purl = page.url
         if _is_login_wall(html, purl):
             await _notify_status(
@@ -1130,7 +1539,7 @@ async def _collect_jobs_for_combo(
         ok = await _wait_captcha_resolve(page, status_callback)
         if not ok:
             return []
-        html = await page.content()
+        html = await _page_html_safe(page, wait_network_idle=True)
         purl = page.url
         if _is_login_wall(html, purl):
             creds = _linkedin_credentials(app_cfg)
@@ -1139,7 +1548,8 @@ async def _collect_jobs_for_combo(
                 if await _submit_linkedin_login(page, email, password, status_callback):
                     await page.goto(url, wait_until="domcontentloaded", timeout=90_000)
                     await _wait_after_navigation(page)
-                    html = await page.content()
+                    html = await _page_html_safe(page, wait_network_idle=True)
+                    await _linkedin_log_job_card_locator(page, "after captcha + login re-goto")
                     purl = page.url
             if _is_login_wall(html, purl):
                 await _notify_status(
@@ -1165,16 +1575,46 @@ async def _collect_jobs_for_combo(
     ) -> dict[str, dict[str, Any]] | None:
         nonlocal logged_empty_parse
         merged: dict[str, dict[str, Any]] = {}
-        max_cycles = _SCROLL_CYCLES_PER_PAGE if use_pagination else _SCROLL_CYCLES_GUEST
-        stall = 0
-        for cycle in range(max_cycles):
-            html = await page.content()
+        # ``/jobs/search-results/`` renders the full page of list cards up front — no virtualized
+        # lazy list. Skip scroll cycles entirely (saves ~30s+ of useless wheel/step per page).
+        sr = "search-results" in (url or "").lower()
+        if sr:
+            html = await _page_html_safe(page, wait_network_idle=False)
             purl = page.url
             if _is_challenge_or_captcha_url(purl):
                 ok = await _wait_captcha_resolve(page, status_callback)
                 if not ok:
                     return None
-                html = await page.content()
+                html = await _page_html_safe(page, wait_network_idle=False)
+                purl = page.url
+
+            batch = parse_linkedin_jobs(html)
+            if not batch and not logged_empty_parse:
+                logged_empty_parse = True
+                _log_parse_zero_jobs(html, purl, f"{role} / {loc} p{page_idx} parse")
+
+            for job in batch:
+                key = _linkedin_list_merge_key(job)
+                if key and key not in merged:
+                    merged[key] = dict(job)
+
+            await _notify_status(
+                status_callback,
+                f"LinkedIn: page {page_idx}: {len(merged)} cards (search-results, no scroll), "
+                f"run total {len(collected)} jobs.",
+            )
+            return merged
+
+        max_cycles = _SCROLL_CYCLES_PER_PAGE if use_pagination else _SCROLL_CYCLES_GUEST
+        stall = 0
+        for cycle in range(max_cycles):
+            html = await _page_html_safe(page, wait_network_idle=False)
+            purl = page.url
+            if _is_challenge_or_captcha_url(purl):
+                ok = await _wait_captcha_resolve(page, status_callback)
+                if not ok:
+                    return None
+                html = await _page_html_safe(page, wait_network_idle=False)
                 purl = page.url
 
             batch = parse_linkedin_jobs(html)
@@ -1184,9 +1624,9 @@ async def _collect_jobs_for_combo(
 
             before = len(merged)
             for job in batch:
-                u = str(job.get("url") or "").strip()
-                if u and u not in merged:
-                    merged[u] = dict(job)
+                key = _linkedin_list_merge_key(job)
+                if key and key not in merged:
+                    merged[key] = dict(job)
             new_cards = len(merged) - before
             await _notify_status(
                 status_callback,
@@ -1197,6 +1637,10 @@ async def _collect_jobs_for_combo(
                 if new_cards == 0:
                     stall += 1
                     if stall >= _SCROLL_STALL_BEFORE_STOP:
+                        logger.info(
+                            "LinkedIn scroll stall: %d consecutive zero-growth scrolls, stopping",
+                            stall,
+                        )
                         break
                 else:
                     stall = 0
@@ -1215,11 +1659,23 @@ async def _collect_jobs_for_combo(
 
         urls_new: list[dict[str, Any]] = []
         seen_skip = 0
-        for u, job in page_cards.items():
-            if await url_exists(u, dedup_days=dedup_days):
-                seen_skip += 1
+        for _k, job in page_cards.items():
+            jurl0 = str(job.get("url") or "").strip()
+            if jurl0:
+                if await url_exists(jurl0, dedup_days=dedup_days):
+                    seen_skip += 1
+                else:
+                    urls_new.append(job)
             else:
-                urls_new.append(job)
+                prev_u = await linkedin_url_for_title_company(
+                    str(job.get("title") or ""),
+                    str(job.get("company") or ""),
+                    dedup_days=dedup_days,
+                )
+                if prev_u:
+                    seen_skip += 1
+                else:
+                    urls_new.append(job)
 
         before_left_filter = len(urls_new)
         urls_new = _filter_linkedin_apply_preference(urls_new, app_cfg)
@@ -1245,19 +1701,51 @@ async def _collect_jobs_for_combo(
         freshness_pass_count = 0
         prev_title = await _read_detail_panel_title(page)
 
+        # Per job: left list (parsed title/company/location) → click row → URL gains
+        # ``currentJobId`` → canonical ``/jobs/view/{id}/`` → right panel extract → filters.
         for job in urls_new:
             if len(collected) >= LINKEDIN_TARGET_JOBS:
                 break
             jid = str(job.get("job_id") or "").strip()
             jurl = str(job.get("url") or "").strip()
-            clicked = await _click_job_in_results_list(page, jid, jurl)
+            list_title = str(job.get("title") or "")
+            raw_idx = job.get("list_dom_index")
+            list_dom_index: int | None = None
+            if raw_idx is not None and str(raw_idx).strip() != "":
+                try:
+                    list_dom_index = int(raw_idx)
+                except ValueError:
+                    list_dom_index = None
+            clicked = await _click_job_in_results_list(
+                page,
+                jid,
+                jurl,
+                list_title,
+                list_dom_index=list_dom_index,
+            )
             if not clicked:
-                logger.warning("LinkedIn: could not click job card %s", jurl[:80])
+                logger.warning(
+                    "LinkedIn: could not click job card %s",
+                    (jurl or list_title or "")[:80],
+                )
                 continue
 
             await _wait_right_panel_after_click(page, prev_title)
             await asyncio.sleep(random.uniform(0.5, 1.5))
             prev_title = await _read_detail_panel_title(page)
+
+            r_url, r_id = await _linkedin_resolve_job_url_after_open(page)
+            if r_url:
+                jurl = r_url
+                jid = r_id
+                job["url"] = r_url
+                job["job_id"] = r_id
+            if not jurl:
+                logger.warning("LinkedIn: no job URL after opening card — %s", list_title[:80])
+                continue
+            if await url_exists(jurl, dedup_days=dedup_days):
+                continue
+
             try:
                 desc_loc = page.locator(
                     ".jobs-description-content__text, .jobs-box__html-content, "

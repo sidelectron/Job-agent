@@ -30,6 +30,97 @@ _PATTERN_B_LI = "ul.jobs-search__results-list > li"
 # Pattern C: scaffold list container
 _PATTERN_C_LI = ".scaffold-layout__list-container li, " "ul.scaffold-layout__list > li"
 
+_DISMISS_ARIA_PREFIX = "Dismiss "
+
+
+def _parse_cards_display_contents(soup: BeautifulSoup) -> list[dict[str, str]]:
+    """
+    ``/jobs/search-results/`` logged-in layout: rows are ``div[data-display-contents]`` with
+    no ``/jobs/view/`` href on the card; title/company/location come from ``<p>`` order.
+    Stable signals: ``data-display-contents``, Dismiss ``aria-label``, plain ``<p>`` text.
+    """
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    dom_idx = 0
+    for card in soup.select('div[data-display-contents="true"]'):
+        if not isinstance(card, Tag):
+            continue
+        dismiss_btn: Tag | None = None
+        for b in card.select("button[aria-label]"):
+            if not isinstance(b, Tag):
+                continue
+            al = (b.get("aria-label") or "").strip()
+            if al.startswith(_DISMISS_ARIA_PREFIX):
+                dismiss_btn = b
+                break
+        if dismiss_btn is None:
+            continue
+
+        # One slot per real list row in document order (matches ``JOB_CARD_SELECTOR`` .nth(i)).
+        slot = dom_idx
+        dom_idx += 1
+
+        dismiss_title = (dismiss_btn.get("aria-label") or "")[
+            len(_DISMISS_ARIA_PREFIX) :
+        ].strip()
+        dismiss_title = _dedupe_repeated_title(dismiss_title)
+
+        texts: list[str] = []
+        for p in card.find_all("p"):
+            if not isinstance(p, Tag):
+                continue
+            t = p.get_text(" ", strip=True)
+            if t:
+                texts.append(t)
+
+        title = _dedupe_repeated_title(texts[0]) if texts else ""
+        if not title and dismiss_title:
+            title = dismiss_title
+        company = texts[1] if len(texts) > 1 else ""
+        location = texts[2] if len(texts) > 2 else ""
+
+        posted_hint = ""
+        for t in reversed(texts):
+            tl = t.lower()
+            if "ago" in tl or "posted on" in tl or "reposted" in tl:
+                posted_hint = t
+                break
+
+        if not title or len(title) < 2:
+            continue
+
+        dedupe_k = f"{title}\x1f{company}\x1f{location}"
+        if dedupe_k in seen:
+            continue
+        seen.add(dedupe_k)
+
+        blob = card.get_text(" ", strip=True).lower()
+        apply_type = "unknown"
+        if re.search(r"\beasy\s+apply\b", blob):
+            apply_type = "easy_apply"
+        else:
+            for el in card.select("[aria-label]"):
+                if not isinstance(el, Tag):
+                    continue
+                al = (el.get("aria-label") or "").strip().lower()
+                if "easy apply" in al and len(al) < 160:
+                    apply_type = "easy_apply"
+                    break
+
+        row: dict[str, str] = {
+            "title": title,
+            "company": company,
+            "url": "",
+            "apply_type": apply_type,
+            "job_id": "",
+            "location": location,
+            "list_dom_index": str(slot),
+        }
+        if posted_hint:
+            row["list_posted_hint"] = posted_hint
+        out.append(row)
+    return out
+
 
 def _detect_apply_type(card_root: Tag | None) -> str:
     """
@@ -503,7 +594,7 @@ def _parse_cards_pattern_d(soup: BeautifulSoup) -> list[dict[str, str]]:
 
 
 def _merge_job_dicts(soup: BeautifulSoup) -> list[dict[str, str]]:
-    """Union A→B→C→scoped→D; later patterns add missing URLs and can fill empty company."""
+    """Union A→B→C→scoped→D; display-contents rows (no list href) merged by title+company+loc."""
     by_url: dict[str, dict[str, str]] = {}
     for fn in (
         _parse_cards_pattern_a,
@@ -529,7 +620,27 @@ def _merge_job_dicts(soup: BeautifulSoup) -> list[dict[str, str]]:
             if (job.get("apply_type") == "easy_apply") or prev.get("apply_type") == "easy_apply":
                 prev["apply_type"] = "easy_apply"
             by_url[u] = prev
-    return list(by_url.values())
+
+    tc_from_url: set[tuple[str, str]] = set()
+    for j in by_url.values():
+        t = str(j.get("title") or "").strip().lower()
+        c = str(j.get("company") or "").strip().lower()
+        if t and c:
+            tc_from_url.add((t, c))
+
+    by_list: dict[str, dict[str, str]] = {}
+    for job in _parse_cards_display_contents(soup):
+        t = str(job.get("title") or "").strip().lower()
+        c = str(job.get("company") or "").strip().lower()
+        if t and c and (t, c) in tc_from_url:
+            continue
+        loc = str(job.get("location") or "").strip().lower()
+        lk = f"{t}\x1f{c}\x1f{loc}"
+        if lk in by_list:
+            continue
+        by_list[lk] = job
+
+    return list(by_url.values()) + list(by_list.values())
 
 
 def parse_linkedin_jobs(html: str) -> list[dict[str, str]]:
@@ -540,10 +651,11 @@ def parse_linkedin_jobs(html: str) -> list[dict[str, str]]:
         j["title"] = _dedupe_repeated_title(str(j.get("title") or ""))
         jid = str(j.get("job_id") or "").strip()
         if not jid:
-            j["job_id"] = _linkedin_job_id_from_url(str(j.get("url") or ""))
+            ju = str(j.get("url") or "").strip()
+            j["job_id"] = _linkedin_job_id_from_url(ju) if ju else ""
         j.setdefault("location", "")
     if jobs:
-        logger.debug("LinkedIn parser merged %s unique job URLs", len(jobs))
+        logger.debug("LinkedIn parser merged %s unique job list entries", len(jobs))
     else:
         logger.warning("LinkedIn parser: no cards from any pattern; returning empty list")
     return jobs
@@ -581,6 +693,7 @@ def discover_selectors(html: str) -> dict[str, object]:
         "C": len(_parse_cards_pattern_c(soup)),
         "scoped": len(_parse_cards_scoped_list(soup)),
         "D": len(_parse_cards_pattern_d(soup)),
+        "display_contents": len(_parse_cards_display_contents(soup)),
     }
     merged = _merge_job_dicts(soup)
     if merged:
