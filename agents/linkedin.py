@@ -697,42 +697,39 @@ async def _extract_right_panel_detail(page: Any) -> dict[str, str]:
 async def _click_linkedin_display_card_body(page: Any, card: Any) -> bool:
     """
     Open the list row: the wrapper ``div[data-display-contents]`` uses ``display: contents``,
-    so it has no layout box — ``bounding_box()`` is useless. Click the first ``<p>`` (title),
-    which is visible and receives hits like the old anchor row.
+    so it has no layout box — ``bounding_box()`` is useless. Click the first ``<p>`` (title).
+
+    After pagination, the first click can open a full ``/jobs/view/`` page (list disappears).
+    If so, ``go_back`` and click the same row again so LinkedIn keeps the split-pane layout.
     """
     try:
         title_p = card.locator("p").first
-        if await title_p.count() > 0:
-            await title_p.scroll_into_view_if_needed(timeout=5000)
+        if await title_p.count() <= 0:
+            return False
+        await title_p.scroll_into_view_if_needed(timeout=5000)
+        await page.wait_for_timeout(300)
+        await title_p.click(timeout=15_000)
+        await page.wait_for_timeout(800)
+        u = page.url or ""
+        # Full job page path — not ``/jobs/search-results/...`` (still has list + currentJobId).
+        if "/jobs/view/" in u and "search-results" not in u.lower():
+            await page.go_back(wait_until="domcontentloaded", timeout=15_000)
+            await page.wait_for_timeout(1000)
+            title_p2 = card.locator("p").first
+            if await title_p2.count() <= 0:
+                logger.debug(
+                    "LinkedIn after go_back: title <p> missing; url=%s", page.url
+                )
+                return False
+            await title_p2.scroll_into_view_if_needed(timeout=5000)
             await page.wait_for_timeout(300)
-            await title_p.click(timeout=15_000)
-            logger.debug("LinkedIn after list title click: url=%s", page.url)
-            return True
+            await title_p2.click(timeout=15_000)
+            await page.wait_for_timeout(800)
+        logger.debug("LinkedIn after list title click: url=%s", page.url)
+        return True
     except Exception:
         logger.debug("LinkedIn card title <p> click failed", exc_info=True)
-    return False
-
-
-async def _linkedin_prime_search_results_split_panel(page: Any, prev_title: str) -> str:
-    """
-    After pagination, no row may be selected — clicks can navigate to full ``/jobs/view/``
-    instead of updating the right pane. Click the first list row once to establish two-pane UX.
-    Returns an updated right-panel title for ``_wait_right_panel_after_click`` sequencing.
-    """
-    if "search-results" not in (page.url or "").lower():
-        return prev_title
-    try:
-        await page.wait_for_timeout(500)
-        first = page.locator(JOB_CARD_SELECTOR).first
-        if await first.count() == 0:
-            return prev_title
-        if not await _click_linkedin_display_card_body(page, first):
-            return prev_title
-        await _wait_right_panel_after_click(page, prev_title)
-        return await _read_detail_panel_title(page)
-    except Exception:
-        logger.debug("LinkedIn prime search-results split panel failed", exc_info=True)
-        return prev_title
+        return False
 
 
 async def _click_job_in_results_list(
@@ -1722,8 +1719,6 @@ async def _collect_jobs_for_combo(
         include_reposts = bool((app_cfg or {}).get("linkedin_include_reposts"))
         freshness_pass_count = 0
         prev_title = await _read_detail_panel_title(page)
-        if page_idx > 1 and "search-results" in (page.url or "").lower():
-            prev_title = await _linkedin_prime_search_results_split_panel(page, prev_title)
 
         # Per job: left list (parsed title/company/location) → click row → URL gains
         # ``currentJobId`` → canonical ``/jobs/view/{id}/`` → right panel extract → filters.
