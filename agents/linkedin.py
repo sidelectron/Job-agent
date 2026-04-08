@@ -696,23 +696,43 @@ async def _extract_right_panel_detail(page: Any) -> dict[str, str]:
 
 async def _click_linkedin_display_card_body(page: Any, card: Any) -> bool:
     """
-    Click the job row without hitting the top-right Dismiss control: use the card's
-    bounding box (left-of-center, mid-height) or a safe in-element offset.
+    Open the list row: the wrapper ``div[data-display-contents]`` uses ``display: contents``,
+    so it has no layout box — ``bounding_box()`` is useless. Click the first ``<p>`` (title),
+    which is visible and receives hits like the old anchor row.
     """
     try:
-        box = await card.bounding_box()
-        if box and box.get("width", 0) > 16 and box.get("height", 0) > 16:
-            w = float(box["width"])
-            h = float(box["height"])
-            x = float(box["x"]) + min(56.0, w * 0.25)
-            y = float(box["y"]) + h * 0.42
-            await page.mouse.click(x, y)
+        title_p = card.locator("p").first
+        if await title_p.count() > 0:
+            await title_p.scroll_into_view_if_needed(timeout=5000)
+            await page.wait_for_timeout(300)
+            await title_p.click(timeout=15_000)
+            logger.debug("LinkedIn after list title click: url=%s", page.url)
             return True
-        await card.click(timeout=15_000, position={"x": 28, "y": 48})
-        return True
     except Exception:
-        logger.debug("LinkedIn display-contents card body click failed", exc_info=True)
-        return False
+        logger.debug("LinkedIn card title <p> click failed", exc_info=True)
+    return False
+
+
+async def _linkedin_prime_search_results_split_panel(page: Any, prev_title: str) -> str:
+    """
+    After pagination, no row may be selected — clicks can navigate to full ``/jobs/view/``
+    instead of updating the right pane. Click the first list row once to establish two-pane UX.
+    Returns an updated right-panel title for ``_wait_right_panel_after_click`` sequencing.
+    """
+    if "search-results" not in (page.url or "").lower():
+        return prev_title
+    try:
+        await page.wait_for_timeout(500)
+        first = page.locator(JOB_CARD_SELECTOR).first
+        if await first.count() == 0:
+            return prev_title
+        if not await _click_linkedin_display_card_body(page, first):
+            return prev_title
+        await _wait_right_panel_after_click(page, prev_title)
+        return await _read_detail_panel_title(page)
+    except Exception:
+        logger.debug("LinkedIn prime search-results split panel failed", exc_info=True)
+        return prev_title
 
 
 async def _click_job_in_results_list(
@@ -727,11 +747,13 @@ async def _click_job_in_results_list(
     Open the left-panel job row.
 
     ``/jobs/search-results/`` list rows have no ``<a href="/jobs/view/">`` — use
-    ``list_dom_index`` (same order as ``JOB_CARD_SELECTOR`` / parser) when present.
+    ``list_dom_index`` (same order as ``JOB_CARD_SELECTOR`` / parser) when present,
+    then click the title ``<p>`` inside the row (``display: contents`` wrapper has no box).
     Legacy layouts: click the job link when href/id are known, else match title on cards.
     """
     if list_dom_index is not None and list_dom_index >= 0:
         try:
+            await page.wait_for_timeout(500)
             cards = page.locator(JOB_CARD_SELECTOR)
             n = await cards.count()
             if list_dom_index < n:
@@ -1700,6 +1722,8 @@ async def _collect_jobs_for_combo(
         include_reposts = bool((app_cfg or {}).get("linkedin_include_reposts"))
         freshness_pass_count = 0
         prev_title = await _read_detail_panel_title(page)
+        if page_idx > 1 and "search-results" in (page.url or "").lower():
+            prev_title = await _linkedin_prime_search_results_split_panel(page, prev_title)
 
         # Per job: left list (parsed title/company/location) → click row → URL gains
         # ``currentJobId`` → canonical ``/jobs/view/{id}/`` → right panel extract → filters.
