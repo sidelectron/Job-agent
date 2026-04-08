@@ -71,6 +71,43 @@ _LINKEDIN_JOBS_SCROLL_PICK_JS = """() => {
   return best || candidates[0] || null;
 }"""
 
+# Click the Nth job row inside the scroll-picker column only (avoids right-pane duplicates).
+_LINKEDIN_JOB_CARD_CLICK_BY_INDEX_JS = (
+    "([sel, idx]) => {\n"
+    "  const pick = "
+    + _LINKEDIN_JOBS_SCROLL_PICK_JS
+    + ";\n"
+    "  const scroller = pick();\n"
+    "  if (!scroller) return { ok: false, n: 0 };\n"
+    "  const cards = Array.from(document.querySelectorAll(sel)).filter((c) => "
+    "scroller.contains(c));\n"
+    "  if (idx < 0 || idx >= cards.length) return { ok: false, n: cards.length };\n"
+    "  const card = cards[idx];\n"
+    "  try { card.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } catch (e) {}\n"
+    "  const inner = card.querySelector(':scope > div');\n"
+    "  if (inner) { inner.click(); return { ok: true, n: cards.length }; }\n"
+    "  const p = card.querySelector('p');\n"
+    "  if (p) { p.click(); return { ok: true, n: cards.length }; }\n"
+    "  return { ok: false, n: cards.length };\n"
+    "}\n"
+)
+
+# Tag the scrollable job list column so ``JOB_CARD_SELECTOR`` can be scoped (avoids right pane / duplicates).
+_LINKEDIN_MARK_JOB_LIST_SCROLL_ROOT_JS = f"""
+() => {{
+  document.querySelectorAll('[data-jobagent-job-list-root]').forEach((e) => {{
+    e.removeAttribute('data-jobagent-job-list-root');
+  }});
+  const pick = {_LINKEDIN_JOBS_SCROLL_PICK_JS};
+  const el = pick();
+  if (el) {{
+    el.setAttribute('data-jobagent-job-list-root', '1');
+    return true;
+  }}
+  return false;
+}}
+"""
+
 _SCROLL_JS = f"""
 () => {{
   const pick = {_LINKEDIN_JOBS_SCROLL_PICK_JS};
@@ -127,12 +164,49 @@ async def _page_html_safe(page: Any, *, wait_network_idle: bool = False) -> str:
     raise RuntimeError("LinkedIn: could not read page HTML")
 
 
+async def _linkedin_mark_job_list_scroll_root(page: Any) -> bool:
+    try:
+        return bool(await page.evaluate(_LINKEDIN_MARK_JOB_LIST_SCROLL_ROOT_JS))
+    except Exception:
+        logger.debug("LinkedIn: mark job list scroll root failed", exc_info=True)
+        return False
+
+
+async def _linkedin_job_cards_locator(page: Any) -> Any:
+    """
+    ``JOB_CARD_SELECTOR`` nodes scoped to the tall scrollable list that holds Dismiss rows.
+    A bare page-wide query also matches unrelated / duplicate nodes (e.g. ~52 vs ~27 real rows).
+    """
+    await _linkedin_mark_job_list_scroll_root(page)
+    root = page.locator('[data-jobagent-job-list-root="1"]').first
+    if await root.count() == 0:
+        return page.locator(JOB_CARD_SELECTOR)
+    scoped = root.locator(JOB_CARD_SELECTOR)
+    try:
+        if await scoped.count() == 0:
+            return page.locator(JOB_CARD_SELECTOR)
+    except Exception:
+        return page.locator(JOB_CARD_SELECTOR)
+    return scoped
+
+
+async def _linkedin_wait_for_scoped_job_cards(page: Any, *, timeout: float) -> None:
+    await _linkedin_mark_job_list_scroll_root(page)
+    root = page.locator('[data-jobagent-job-list-root="1"]').first
+    if await root.count() > 0:
+        first = root.locator(JOB_CARD_SELECTOR).first
+        await first.wait_for(state="attached", timeout=timeout)
+    else:
+        await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=timeout)
+
+
 async def _linkedin_log_job_card_locator(page: Any, context: str) -> None:
     try:
-        n = await page.locator(JOB_CARD_SELECTOR).count()
+        cards = await _linkedin_job_cards_locator(page)
+        n = await cards.count()
         head = JOB_CARD_SELECTOR[:220] + ("…" if len(JOB_CARD_SELECTOR) > 220 else "")
         logger.info(
-            "LinkedIn [%s] JOB_CARD_SELECTOR → %s node(s); (truncated) %s",
+            "LinkedIn [%s] JOB_CARD_SELECTOR (scoped list) → %s node(s); (truncated) %s",
             context,
             n,
             head,
@@ -696,39 +770,32 @@ async def _extract_right_panel_detail(page: Any) -> dict[str, str]:
 
 async def _click_linkedin_display_card_body(page: Any, card: Any) -> bool:
     """
-    Open the list row: the wrapper ``div[data-display-contents]`` uses ``display: contents``,
-    so it has no layout box — ``bounding_box()`` is useless. Click the first ``<p>`` (title).
+    Open the list row: outer ``div[data-display-contents]`` is ``display: contents`` (no box).
+    Prefer the direct child ``div`` (row chrome + handler); fall back to first ``<p>``.
 
-    After pagination, the first click can open a full ``/jobs/view/`` page (list disappears).
-    If so, ``go_back`` and click the same row again so LinkedIn keeps the split-pane layout.
+    After pagination on ``/jobs/search-results/``, split-pane mode is primed separately by
+    ``_prime_split_panel_after_pagination`` — no per-click ``go_back`` here.
     """
     try:
-        title_p = card.locator("p").first
-        if await title_p.count() <= 0:
-            return False
-        await title_p.scroll_into_view_if_needed(timeout=5000)
-        await page.wait_for_timeout(300)
-        await title_p.click(timeout=15_000)
-        await page.wait_for_timeout(800)
-        u = page.url or ""
-        # Full job page path — not ``/jobs/search-results/...`` (still has list + currentJobId).
-        if "/jobs/view/" in u and "search-results" not in u.lower():
-            await page.go_back(wait_until="domcontentloaded", timeout=15_000)
-            await page.wait_for_timeout(1000)
-            title_p2 = card.locator("p").first
-            if await title_p2.count() <= 0:
-                logger.debug(
-                    "LinkedIn after go_back: title <p> missing; url=%s", page.url
-                )
-                return False
-            await title_p2.scroll_into_view_if_needed(timeout=5000)
+        inner = card.locator(":scope > div").first
+        if await inner.count() > 0:
+            await inner.scroll_into_view_if_needed(timeout=5000)
             await page.wait_for_timeout(300)
-            await title_p2.click(timeout=15_000)
+            await inner.click(timeout=15_000)
             await page.wait_for_timeout(800)
-        logger.debug("LinkedIn after list title click: url=%s", page.url)
-        return True
+            logger.debug("LinkedIn after list row click: url=%s", page.url)
+            return True
+        title_p = card.locator("p").first
+        if await title_p.count() > 0:
+            await title_p.scroll_into_view_if_needed(timeout=5000)
+            await page.wait_for_timeout(300)
+            await title_p.click(timeout=15_000)
+            await page.wait_for_timeout(800)
+            logger.debug("LinkedIn after list row click (<p> fallback): url=%s", page.url)
+            return True
+        return False
     except Exception:
-        logger.debug("LinkedIn card title <p> click failed", exc_info=True)
+        logger.debug("LinkedIn card click failed", exc_info=True)
         return False
 
 
@@ -745,13 +812,31 @@ async def _click_job_in_results_list(
 
     ``/jobs/search-results/`` list rows have no ``<a href="/jobs/view/">`` — use
     ``list_dom_index`` (same order as ``JOB_CARD_SELECTOR`` / parser) when present,
-    then click the title ``<p>`` inside the row (``display: contents`` wrapper has no box).
+    then click the row's ``:scope > div`` (inner wrapper), not the title ``<p>``, when possible.
     Legacy layouts: click the job link when href/id are known, else match title on cards.
     """
     if list_dom_index is not None and list_dom_index >= 0:
         try:
             await page.wait_for_timeout(500)
-            cards = page.locator(JOB_CARD_SELECTOR)
+            res = await page.evaluate(
+                _LINKEDIN_JOB_CARD_CLICK_BY_INDEX_JS,
+                [JOB_CARD_SELECTOR, list_dom_index],
+            )
+            if isinstance(res, dict) and res.get("ok"):
+                await page.wait_for_timeout(800)
+                logger.debug(
+                    "LinkedIn list_dom_index=%s click via scoped evaluate (n=%s)",
+                    list_dom_index,
+                    res.get("n"),
+                )
+                return True
+            if isinstance(res, dict):
+                logger.debug(
+                    "LinkedIn scoped evaluate click failed list_dom_index=%s n=%s",
+                    list_dom_index,
+                    res.get("n"),
+                )
+            cards = await _linkedin_job_cards_locator(page)
             n = await cards.count()
             if list_dom_index < n:
                 return await _click_linkedin_display_card_body(
@@ -791,7 +876,7 @@ async def _click_job_in_results_list(
     if not lt:
         return False
     try:
-        cards = page.locator(JOB_CARD_SELECTOR)
+        cards = await _linkedin_job_cards_locator(page)
         n = await cards.count()
         for i in range(n):
             card = cards.nth(i)
@@ -1079,7 +1164,7 @@ async def _wait_after_navigation(page: Any) -> None:
     except PlaywrightTimeoutError:
         logger.debug("networkidle timeout; continuing with DOM state")
     try:
-        await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=25_000)
+        await _linkedin_wait_for_scoped_job_cards(page, timeout=25_000)
     except PlaywrightTimeoutError:
         logger.debug("job card selector wait timeout")
 
@@ -1103,7 +1188,7 @@ async def _wait_captcha_resolve(page: Any, status_callback: Any) -> bool:
         if _is_no_results(html):
             return True
         try:
-            await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=5_000)
+            await _linkedin_wait_for_scoped_job_cards(page, timeout=5_000)
             return True
         except PlaywrightTimeoutError:
             continue
@@ -1138,11 +1223,10 @@ async def _scroll_list_once(page: Any) -> None:
     except Exception as e:
         logger.debug("LinkedIn smart scroll: %s", e)
     try:
-        n = await page.locator(JOB_CARD_SELECTOR).count()
+        cards = await _linkedin_job_cards_locator(page)
+        n = await cards.count()
         if n > 0:
-            await page.locator(JOB_CARD_SELECTOR).nth(n - 1).scroll_into_view_if_needed(
-                timeout=10_000
-            )
+            await cards.nth(n - 1).scroll_into_view_if_needed(timeout=10_000)
     except Exception as e:
         logger.debug("scroll_into_view last job card: %s", e)
     await asyncio.sleep(0.4)
@@ -1314,6 +1398,30 @@ async def _linkedin_click_jobs_pagination_next(page: Any) -> bool:
     return False
 
 
+async def _linkedin_click_jobs_pagination_next_in_scope(page: Any) -> bool:
+    """Fallback Next inside pagination nav when page-wide role/CSS probes miss."""
+    scope = await _linkedin_pagination_scope(page)
+    for sel in (
+        "button.jobs-search-pagination__button--next",
+        "button.artdeco-pagination__button--next",
+        'button[aria-label="Next"]',
+        'button[aria-label="Next page"]',
+        'button[aria-label*="Go to next page"]',
+        'button[aria-label*="Next"]',
+    ):
+        try:
+            loc = scope.locator(sel).first
+            if await loc.count() == 0:
+                continue
+            if await loc.is_disabled():
+                continue
+            await loc.click(timeout=15_000)
+            return True
+        except Exception:
+            continue
+    return False
+
+
 async def _wait_for_pagination_page(
     page: Any, expected_page: int, *, timeout_ms: float = 8_000.0
 ) -> None:
@@ -1328,9 +1436,72 @@ async def _wait_for_pagination_page(
     # Fallback: LinkedIn may update list without changing aria immediately
     await asyncio.sleep(3.0)
     try:
-        await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=15_000)
+        await _linkedin_wait_for_scoped_job_cards(page, timeout=15_000)
     except PlaywrightTimeoutError:
         logger.debug("job cards after pagination wait timeout")
+
+
+async def _prime_split_panel_after_pagination(page: Any) -> None:
+    """
+    On ``/jobs/search-results/`` page 2+, the list is not in split-pane mode until the user
+    (or we) opens a job full-page and ``go_back``. Run this **before** ``parse_linkedin_jobs``
+    so ``list_dom_index`` matches the post-``go_back`` DOM.
+    """
+    logger.info(
+        "LinkedIn: priming split panel, current url=%s", (page.url or "")[:100]
+    )
+    if "search-results" not in (page.url or "").lower():
+        logger.info("LinkedIn: priming — skipped (not on search-results URL)")
+        return
+    try:
+        cards = await _linkedin_job_cards_locator(page)
+        card_count = await cards.count()
+        logger.info("LinkedIn: priming — found %s cards", card_count)
+        if card_count == 0:
+            return
+        card0 = cards.first
+        first_inner = card0.locator(":scope > div").first
+        inner_count = await first_inner.count()
+        logger.info("LinkedIn: priming — first card inner div count=%s", inner_count)
+        if inner_count > 0:
+            await first_inner.scroll_into_view_if_needed(timeout=5000)
+            await page.wait_for_timeout(300)
+            await first_inner.click(timeout=15_000)
+            await page.wait_for_timeout(1000)
+            logger.info(
+                "LinkedIn: priming — after click url=%s", (page.url or "")[:100]
+            )
+        else:
+            tp = card0.locator("p").first
+            p_count = await tp.count()
+            logger.info("LinkedIn: priming — first card <p> count=%s", p_count)
+            if p_count <= 0:
+                return
+            await tp.scroll_into_view_if_needed(timeout=5000)
+            await page.wait_for_timeout(300)
+            await tp.click(timeout=15_000)
+            await page.wait_for_timeout(1000)
+            logger.info(
+                "LinkedIn: priming — after <p> click url=%s", (page.url or "")[:100]
+            )
+        url_after = page.url or ""
+        if "/jobs/view/" in url_after and "search-results" not in url_after.lower():
+            logger.info("LinkedIn: priming — navigated to job page, going back")
+            await page.go_back(wait_until="domcontentloaded", timeout=15_000)
+            await page.wait_for_timeout(2000)
+            await _linkedin_wait_for_scoped_job_cards(page, timeout=15_000)
+            logger.info(
+                "LinkedIn: priming — back on search results, url=%s",
+                (page.url or "")[:100],
+            )
+        else:
+            logger.info(
+                "LinkedIn: priming — did NOT navigate away, split panel may already be active "
+                "(url=%s)",
+                (url_after or "")[:100],
+            )
+    except Exception:
+        logger.debug("LinkedIn prime split panel failed", exc_info=True)
 
 
 async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
@@ -1349,14 +1520,10 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
 
     sr = "search-results" in (page.url or "").lower()
     if sr:
-        if before is not None and before > target_page:
-            logger.warning(
-                "LinkedIn pagination: active page %s already past target %s",
-                before,
-                target_page,
-            )
-            return False
+        # Do not trust ``before`` for gating: mis-read active page would block Next (e.g. page 3+).
         ok = await _linkedin_click_jobs_pagination_next(page)
+        if not ok:
+            ok = await _linkedin_click_jobs_pagination_next_in_scope(page)
         if not ok:
             logger.warning(
                 "LinkedIn pagination: Next button not found or disabled (want page %s, was %s)",
@@ -1369,10 +1536,10 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
             target_page,
             before,
         )
-        await _wait_for_pagination_page(page, target_page)
+        await asyncio.sleep(1.0)
         await _wait_after_navigation(page)
         try:
-            await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=20_000)
+            await _linkedin_wait_for_scoped_job_cards(page, timeout=20_000)
         except PlaywrightTimeoutError:
             logger.debug("job cards after search-results Next wait timeout")
         return True
@@ -1465,7 +1632,7 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
 
     # 4) Next chevron (single-step only)
     can_use_next = (before is not None and target_page == before + 1) or (
-        before is None and target_page == 2
+        before is None and target_page >= 2
     )
     if can_use_next:
         next_selectors = (
@@ -1670,6 +1837,10 @@ async def _collect_jobs_for_combo(
     async def process_jobs_on_current_page(page_idx: int) -> tuple[bool, int]:
         nonlocal consecutive_stale_pages
         before_run_total = len(collected)
+        if page_idx > 1 and "search-results" in (page.url or "").lower():
+            logger.info("LinkedIn: priming split panel for page %s", page_idx)
+            await page.wait_for_timeout(2000)
+            await _prime_split_panel_after_pagination(page)
         page_cards = await scroll_and_parse_page(page_idx)
         if page_cards is None:
             return True, 0
@@ -1853,7 +2024,7 @@ async def _collect_jobs_for_combo(
                         break
                     await asyncio.sleep(_POST_PAGE_NAV_SLEEP_SEC)
                     try:
-                        await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=20_000)
+                        await _linkedin_wait_for_scoped_job_cards(page, timeout=20_000)
                     except PlaywrightTimeoutError:
                         logger.debug("job cards after pagination wait timeout")
         else:
