@@ -71,42 +71,64 @@ _LINKEDIN_JOBS_SCROLL_PICK_JS = """() => {
   return best || candidates[0] || null;
 }"""
 
-# Click the Nth job row inside the scroll-picker column only (avoids right-pane duplicates).
-_LINKEDIN_JOB_CARD_CLICK_BY_INDEX_JS = (
+# Scroller-scoped metrics / click point (same ``pick()`` as scroll). No DOM markers — locator
+# scoping via ``data-jobagent-*`` was unreliable across pages; use JS + ``mouse.click`` for rows.
+_LINKEDIN_SCOPED_JOB_CARDS_METRICS_JS = (
+    "(sel) => {\n"
+    "  const pick = "
+    + _LINKEDIN_JOBS_SCROLL_PICK_JS
+    + ";\n"
+    "  const scroller = pick();\n"
+    "  const allCards = document.querySelectorAll(sel);\n"
+    "  const cards = scroller\n"
+    "    ? Array.from(allCards).filter((c) => scroller.contains(c))\n"
+    "    : Array.from(allCards);\n"
+    "  return { n: cards.length, totalOnPage: allCards.length };\n"
+    "}\n"
+)
+
+_LINKEDIN_JOB_CARD_CLICK_POINT_JS = (
     "([sel, idx]) => {\n"
     "  const pick = "
     + _LINKEDIN_JOBS_SCROLL_PICK_JS
     + ";\n"
     "  const scroller = pick();\n"
-    "  if (!scroller) return { ok: false, n: 0 };\n"
-    "  const cards = Array.from(document.querySelectorAll(sel)).filter((c) => "
-    "scroller.contains(c));\n"
-    "  if (idx < 0 || idx >= cards.length) return { ok: false, n: cards.length };\n"
+    "  const allCards = document.querySelectorAll(sel);\n"
+    "  const cards = scroller\n"
+    "    ? Array.from(allCards).filter((c) => scroller.contains(c))\n"
+    "    : Array.from(allCards);\n"
+    "  if (idx < 0 || idx >= cards.length) return null;\n"
     "  const card = cards[idx];\n"
-    "  try { card.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } catch (e) {}\n"
     "  const inner = card.querySelector(':scope > div');\n"
-    "  if (inner) { inner.click(); return { ok: true, n: cards.length }; }\n"
-    "  const p = card.querySelector('p');\n"
-    "  if (p) { p.click(); return { ok: true, n: cards.length }; }\n"
-    "  return { ok: false, n: cards.length };\n"
+    "  const el = inner || card.querySelector('p') || card;\n"
+    "  try { el.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } catch (e) {}\n"
+    "  const r = el.getBoundingClientRect();\n"
+    "  if (!(r.width > 0 && r.height > 0)) return null;\n"
+    "  return {\n"
+    "    x: r.x + r.width / 3,\n"
+    "    y: r.y + r.height / 2,\n"
+    "    n: cards.length,\n"
+    "    totalOnPage: allCards.length,\n"
+    "  };\n"
     "}\n"
 )
 
-# Tag the scrollable job list column so ``JOB_CARD_SELECTOR`` can be scoped (avoids right pane / duplicates).
-_LINKEDIN_MARK_JOB_LIST_SCROLL_ROOT_JS = f"""
-() => {{
-  document.querySelectorAll('[data-jobagent-job-list-root]').forEach((e) => {{
-    e.removeAttribute('data-jobagent-job-list-root');
-  }});
-  const pick = {_LINKEDIN_JOBS_SCROLL_PICK_JS};
-  const el = pick();
-  if (el) {{
-    el.setAttribute('data-jobagent-job-list-root', '1');
-    return true;
-  }}
-  return false;
-}}
-"""
+_LINKEDIN_SCROLL_LAST_SCOPED_CARD_JS = (
+    "(sel) => {\n"
+    "  const pick = "
+    + _LINKEDIN_JOBS_SCROLL_PICK_JS
+    + ";\n"
+    "  const scroller = pick();\n"
+    "  if (!scroller) return false;\n"
+    "  const cards = Array.from(document.querySelectorAll(sel)).filter((c) => "
+    "scroller.contains(c));\n"
+    "  if (cards.length === 0) return false;\n"
+    "  try {\n"
+    "    cards[cards.length - 1].scrollIntoView({ block: 'end', behavior: 'instant' });\n"
+    "  } catch (e) {}\n"
+    "  return true;\n"
+    "}\n"
+)
 
 _SCROLL_JS = f"""
 () => {{
@@ -164,53 +186,73 @@ async def _page_html_safe(page: Any, *, wait_network_idle: bool = False) -> str:
     raise RuntimeError("LinkedIn: could not read page HTML")
 
 
-async def _linkedin_mark_job_list_scroll_root(page: Any) -> bool:
-    try:
-        return bool(await page.evaluate(_LINKEDIN_MARK_JOB_LIST_SCROLL_ROOT_JS))
-    except Exception:
-        logger.debug("LinkedIn: mark job list scroll root failed", exc_info=True)
-        return False
-
-
 async def _linkedin_job_cards_locator(page: Any) -> Any:
+    """Page-wide ``JOB_CARD_SELECTOR`` (legacy links / title match). Indexed opens use JS scroller + mouse."""
+    return page.locator(JOB_CARD_SELECTOR)
+
+
+async def _linkedin_wait_for_job_cards(page: Any, *, timeout: float) -> None:
+    await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=timeout)
+
+
+async def _linkedin_click_job_card_in_scroller_by_index(
+    page: Any,
+    idx: int,
+    *,
+    log_prefix: str = "LinkedIn click",
+    post_click_ms: int = 800,
+) -> bool:
     """
-    ``JOB_CARD_SELECTOR`` nodes scoped to the tall scrollable list that holds Dismiss rows.
-    A bare page-wide query also matches unrelated / duplicate nodes (e.g. ~52 vs ~27 real rows).
+    Resolve the Nth job row inside the scroll-picker column, then trusted ``mouse.click``
+    at a point on the row (not synthetic ``element.click()``).
     """
-    await _linkedin_mark_job_list_scroll_root(page)
-    root = page.locator('[data-jobagent-job-list-root="1"]').first
-    if await root.count() == 0:
-        return page.locator(JOB_CARD_SELECTOR)
-    scoped = root.locator(JOB_CARD_SELECTOR)
+    if idx < 0:
+        return False
     try:
-        if await scoped.count() == 0:
-            return page.locator(JOB_CARD_SELECTOR)
+        box = await page.evaluate(
+            _LINKEDIN_JOB_CARD_CLICK_POINT_JS,
+            [JOB_CARD_SELECTOR, idx],
+        )
     except Exception:
-        return page.locator(JOB_CARD_SELECTOR)
-    return scoped
-
-
-async def _linkedin_wait_for_scoped_job_cards(page: Any, *, timeout: float) -> None:
-    await _linkedin_mark_job_list_scroll_root(page)
-    root = page.locator('[data-jobagent-job-list-root="1"]').first
-    if await root.count() > 0:
-        first = root.locator(JOB_CARD_SELECTOR).first
-        await first.wait_for(state="attached", timeout=timeout)
-    else:
-        await page.wait_for_selector(JOB_CARD_SELECTOR, timeout=timeout)
+        logger.debug("LinkedIn job card click-point evaluate failed", exc_info=True)
+        return False
+    if not isinstance(box, dict):
+        return False
+    x, y = box.get("x"), box.get("y")
+    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        return False
+    logger.info(
+        "%s: index=%s scoped=%s totalOnPage=%s point=(%s,%s)",
+        log_prefix,
+        idx,
+        box.get("n"),
+        box.get("totalOnPage"),
+        int(x),
+        int(y),
+    )
+    await page.mouse.click(float(x), float(y))
+    await page.wait_for_timeout(post_click_ms)
+    return True
 
 
 async def _linkedin_log_job_card_locator(page: Any, context: str) -> None:
     try:
-        cards = await _linkedin_job_cards_locator(page)
-        n = await cards.count()
+        m = await page.evaluate(_LINKEDIN_SCOPED_JOB_CARDS_METRICS_JS, JOB_CARD_SELECTOR)
         head = JOB_CARD_SELECTOR[:220] + ("…" if len(JOB_CARD_SELECTOR) > 220 else "")
-        logger.info(
-            "LinkedIn [%s] JOB_CARD_SELECTOR (scoped list) → %s node(s); (truncated) %s",
-            context,
-            n,
-            head,
-        )
+        if isinstance(m, dict):
+            logger.info(
+                "LinkedIn [%s] scroller cards=%s selector_matches=%s; (truncated) %s",
+                context,
+                m.get("n"),
+                m.get("totalOnPage"),
+                head,
+            )
+        else:
+            logger.info(
+                "LinkedIn [%s] job card metrics unavailable; (truncated) %s",
+                context,
+                head,
+            )
     except Exception as e:
         logger.debug("LinkedIn job-card locator count failed [%s]: %s", context, e)
 
@@ -818,37 +860,16 @@ async def _click_job_in_results_list(
     if list_dom_index is not None and list_dom_index >= 0:
         try:
             await page.wait_for_timeout(500)
-            res = await page.evaluate(
-                _LINKEDIN_JOB_CARD_CLICK_BY_INDEX_JS,
-                [JOB_CARD_SELECTOR, list_dom_index],
-            )
-            if isinstance(res, dict) and res.get("ok"):
-                await page.wait_for_timeout(800)
-                logger.debug(
-                    "LinkedIn list_dom_index=%s click via scoped evaluate (n=%s)",
-                    list_dom_index,
-                    res.get("n"),
-                )
+            if await _linkedin_click_job_card_in_scroller_by_index(
+                page, list_dom_index, log_prefix="LinkedIn click"
+            ):
                 return True
-            if isinstance(res, dict):
-                logger.debug(
-                    "LinkedIn scoped evaluate click failed list_dom_index=%s n=%s",
-                    list_dom_index,
-                    res.get("n"),
-                )
-            cards = await _linkedin_job_cards_locator(page)
-            n = await cards.count()
-            if list_dom_index < n:
-                return await _click_linkedin_display_card_body(
-                    page, cards.nth(list_dom_index)
-                )
             logger.debug(
-                "LinkedIn list_dom_index %s out of range (only %s cards)",
+                "LinkedIn list_dom_index %s bbox/mouse click missed (see prior info log)",
                 list_dom_index,
-                n,
             )
         except Exception:
-            logger.debug("LinkedIn index card click failed", exc_info=True)
+            logger.debug("LinkedIn scoped bbox click failed", exc_info=True)
 
     jid = (job_id or "").strip()
     jurl = (job_url or "").strip()
@@ -1164,7 +1185,7 @@ async def _wait_after_navigation(page: Any) -> None:
     except PlaywrightTimeoutError:
         logger.debug("networkidle timeout; continuing with DOM state")
     try:
-        await _linkedin_wait_for_scoped_job_cards(page, timeout=25_000)
+        await _linkedin_wait_for_job_cards(page, timeout=25_000)
     except PlaywrightTimeoutError:
         logger.debug("job card selector wait timeout")
 
@@ -1188,7 +1209,7 @@ async def _wait_captcha_resolve(page: Any, status_callback: Any) -> bool:
         if _is_no_results(html):
             return True
         try:
-            await _linkedin_wait_for_scoped_job_cards(page, timeout=5_000)
+            await _linkedin_wait_for_job_cards(page, timeout=5_000)
             return True
         except PlaywrightTimeoutError:
             continue
@@ -1223,12 +1244,9 @@ async def _scroll_list_once(page: Any) -> None:
     except Exception as e:
         logger.debug("LinkedIn smart scroll: %s", e)
     try:
-        cards = await _linkedin_job_cards_locator(page)
-        n = await cards.count()
-        if n > 0:
-            await cards.nth(n - 1).scroll_into_view_if_needed(timeout=10_000)
+        await page.evaluate(_LINKEDIN_SCROLL_LAST_SCOPED_CARD_JS, JOB_CARD_SELECTOR)
     except Exception as e:
-        logger.debug("scroll_into_view last job card: %s", e)
+        logger.debug("scroll_into_view last scoped job card: %s", e)
     await asyncio.sleep(0.4)
     try:
         rect = await page.evaluate(
@@ -1436,7 +1454,7 @@ async def _wait_for_pagination_page(
     # Fallback: LinkedIn may update list without changing aria immediately
     await asyncio.sleep(3.0)
     try:
-        await _linkedin_wait_for_scoped_job_cards(page, timeout=15_000)
+        await _linkedin_wait_for_job_cards(page, timeout=15_000)
     except PlaywrightTimeoutError:
         logger.debug("job cards after pagination wait timeout")
 
@@ -1454,42 +1472,36 @@ async def _prime_split_panel_after_pagination(page: Any) -> None:
         logger.info("LinkedIn: priming — skipped (not on search-results URL)")
         return
     try:
-        cards = await _linkedin_job_cards_locator(page)
-        card_count = await cards.count()
-        logger.info("LinkedIn: priming — found %s cards", card_count)
-        if card_count == 0:
+        metrics = await page.evaluate(
+            _LINKEDIN_SCOPED_JOB_CARDS_METRICS_JS, JOB_CARD_SELECTOR
+        )
+        n_in = int((metrics or {}).get("n") or 0) if isinstance(metrics, dict) else 0
+        n_tot = int((metrics or {}).get("totalOnPage") or 0) if isinstance(metrics, dict) else 0
+        logger.info(
+            "LinkedIn: priming — scroller cards=%s (selector matches=%s)",
+            n_in,
+            n_tot,
+        )
+        if n_in <= 0:
             return
-        card0 = cards.first
-        first_inner = card0.locator(":scope > div").first
-        inner_count = await first_inner.count()
-        logger.info("LinkedIn: priming — first card inner div count=%s", inner_count)
-        if inner_count > 0:
-            await first_inner.scroll_into_view_if_needed(timeout=5000)
-            await page.wait_for_timeout(300)
-            await first_inner.click(timeout=15_000)
-            await page.wait_for_timeout(1000)
-            logger.info(
-                "LinkedIn: priming — after click url=%s", (page.url or "")[:100]
-            )
-        else:
-            tp = card0.locator("p").first
-            p_count = await tp.count()
-            logger.info("LinkedIn: priming — first card <p> count=%s", p_count)
-            if p_count <= 0:
-                return
-            await tp.scroll_into_view_if_needed(timeout=5000)
-            await page.wait_for_timeout(300)
-            await tp.click(timeout=15_000)
-            await page.wait_for_timeout(1000)
-            logger.info(
-                "LinkedIn: priming — after <p> click url=%s", (page.url or "")[:100]
-            )
+        primed = await _linkedin_click_job_card_in_scroller_by_index(
+            page,
+            0,
+            log_prefix="LinkedIn: priming",
+            post_click_ms=1000,
+        )
+        if not primed:
+            logger.info("LinkedIn: priming — could not click first row in scroller")
+            return
+        logger.info(
+            "LinkedIn: priming — after click url=%s", (page.url or "")[:100]
+        )
         url_after = page.url or ""
         if "/jobs/view/" in url_after and "search-results" not in url_after.lower():
             logger.info("LinkedIn: priming — navigated to job page, going back")
             await page.go_back(wait_until="domcontentloaded", timeout=15_000)
             await page.wait_for_timeout(2000)
-            await _linkedin_wait_for_scoped_job_cards(page, timeout=15_000)
+            await _linkedin_wait_for_job_cards(page, timeout=15_000)
             logger.info(
                 "LinkedIn: priming — back on search results, url=%s",
                 (page.url or "")[:100],
@@ -1539,7 +1551,7 @@ async def _click_next_jobs_page(page: Any, target_page: int) -> bool:
         await asyncio.sleep(1.0)
         await _wait_after_navigation(page)
         try:
-            await _linkedin_wait_for_scoped_job_cards(page, timeout=20_000)
+            await _linkedin_wait_for_job_cards(page, timeout=20_000)
         except PlaywrightTimeoutError:
             logger.debug("job cards after search-results Next wait timeout")
         return True
@@ -2024,7 +2036,7 @@ async def _collect_jobs_for_combo(
                         break
                     await asyncio.sleep(_POST_PAGE_NAV_SLEEP_SEC)
                     try:
-                        await _linkedin_wait_for_scoped_job_cards(page, timeout=20_000)
+                        await _linkedin_wait_for_job_cards(page, timeout=20_000)
                     except PlaywrightTimeoutError:
                         logger.debug("job cards after pagination wait timeout")
         else:
