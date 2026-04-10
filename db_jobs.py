@@ -233,6 +233,21 @@ async def delete_all_jobs() -> int:
     return n
 
 
+async def delete_jobs_found_today() -> int:
+    """
+    Delete jobs collected on the local calendar day (``found_at`` >= local midnight).
+    Returns how many rows were deleted.
+    """
+    start = _today_start_iso()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "DELETE FROM jobs WHERE found_at >= ?",
+            (start,),
+        )
+        await db.commit()
+        return cur.rowcount
+
+
 async def get_all_jobs(
     *,
     source: str | None = None,

@@ -55,23 +55,54 @@ JOB_CARD_SELECTOR = (
     'div[data-display-contents="true"]:has(button[aria-label^="Dismiss"])'
 )
 
-# Pick the tall scrollable div that actually holds job cards (no LinkedIn class names).
+# Pick the **narrowest** tall scrollable column with several job rows (Dismiss buttons).
+# Wider/taller panes can be the detail column — narrowest ~left list on ``/jobs/search-results/``.
 _LINKEDIN_JOBS_SCROLL_PICK_JS = """() => {
   const candidates = Array.from(document.querySelectorAll('div')).filter(d => {
     const s = getComputedStyle(d);
     return (s.overflowY === 'auto' || s.overflowY === 'scroll') && d.scrollHeight > 2000;
   });
   let best = null;
-  let bestN = -1;
   for (const el of candidates) {
     const n = el.querySelectorAll('button[aria-label^="Dismiss"]').length;
-    if (n > bestN) {
-      bestN = n;
+    if (n < 3) continue;
+    const r = el.getBoundingClientRect();
+    if (!best) {
       best = el;
+      continue;
     }
+    const br = best.getBoundingClientRect();
+    if (r.width < br.width) best = el;
   }
   return best || candidates[0] || null;
 }"""
+
+# Scoped row click point: same scroller pick + ``JOB_CARD_SELECTOR`` filter + trusted mouse click.
+_LINKEDIN_JOB_CARD_CLICK_POINT_JS = (
+    "([sel, idx]) => {\n"
+    "  const pick = "
+    + _LINKEDIN_JOBS_SCROLL_PICK_JS
+    + ";\n"
+    "  const scroller = pick();\n"
+    "  const allCards = document.querySelectorAll(sel);\n"
+    "  const cards = scroller\n"
+    "    ? Array.from(allCards).filter((c) => scroller.contains(c))\n"
+    "    : Array.from(allCards);\n"
+    "  if (idx < 0 || idx >= cards.length) return null;\n"
+    "  const card = cards[idx];\n"
+    "  const inner = card.querySelector(':scope > div');\n"
+    "  const el = inner || card.querySelector('p') || card;\n"
+    "  try { el.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } catch (e) {}\n"
+    "  const r = el.getBoundingClientRect();\n"
+    "  if (!(r.width > 0 && r.height > 0)) return null;\n"
+    "  return {\n"
+    "    x: r.x + r.width / 2,\n"
+    "    y: r.y + r.height / 2,\n"
+    "    n: cards.length,\n"
+    "    totalOnPage: allCards.length,\n"
+    "  };\n"
+    "}\n"
+)
 
 # Legacy ``/jobs/search/`` virtualization: scroll last list row inside the picked scroller.
 _LINKEDIN_SCROLL_LAST_JOB_IN_PICKED_SCROLLER_JS = (
@@ -170,6 +201,43 @@ async def _linkedin_log_job_card_locator(page: Any, context: str) -> None:
         )
     except Exception as e:
         logger.debug("LinkedIn job-card locator count failed [%s]: %s", context, e)
+
+
+async def _linkedin_click_job_card_in_scroller_by_index(
+    page: Any,
+    idx: int,
+    *,
+    log_prefix: str = "LinkedIn list click",
+    post_click_ms: int = 800,
+) -> bool:
+    """Open a list row by index inside the narrow left scroller; ``page.mouse.click`` (trusted)."""
+    if idx < 0:
+        return False
+    try:
+        box = await page.evaluate(
+            _LINKEDIN_JOB_CARD_CLICK_POINT_JS,
+            [JOB_CARD_SELECTOR, idx],
+        )
+    except Exception:
+        logger.debug("LinkedIn job card click-point evaluate failed", exc_info=True)
+        return False
+    if not isinstance(box, dict):
+        return False
+    x, y = box.get("x"), box.get("y")
+    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        return False
+    logger.info(
+        "%s: index=%s scoped=%s totalOnPage=%s at (%s,%s)",
+        log_prefix,
+        idx,
+        box.get("n"),
+        box.get("totalOnPage"),
+        int(x),
+        int(y),
+    )
+    await page.mouse.click(float(x), float(y))
+    await page.wait_for_timeout(post_click_ms)
+    return True
 
 
 _PARSE_DEBUG_HTML_PREFIX = 2000
@@ -442,6 +510,26 @@ def _filter_linkedin_apply_preference(
     ]
 
 
+def _linkedin_merge_list_and_panel_apply_type(
+    list_job: dict[str, Any], panel_apply: str
+) -> str:
+    """
+    If either the list card or the detail panel indicates Easy Apply, use ``easy_apply``.
+    Avoids dropping the list signal when the panel mis-detects (common on search-results).
+    """
+    p = str(panel_apply or "").strip().lower()
+    l = str(list_job.get("apply_type") or "").strip().lower()
+    if l == "easy_apply" or p == "easy_apply":
+        return "easy_apply"
+    if p == "external":
+        return "external"
+    if p == "unknown" and l == "external":
+        return "external"
+    if p != "unknown":
+        return p
+    return l if l else "unknown"
+
+
 def _linkedin_title_company_key(title: str, company: str) -> tuple[str, str] | None:
     t = (title or "").strip().lower()
     c = (company or "").strip().lower()
@@ -502,16 +590,24 @@ async def _linkedin_try_title_company_dedup(
 
 
 def _parse_hours_ago(low: str) -> int | None:
-    m = re.search(r"(\d+)\s*hours?\s*ago", low)
+    m = re.search(r"(\d+)\s*(?:hours?|hrs?)\s*ago", low)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)\s*h\b\s*ago", low)
     if m:
         return int(m.group(1))
     if re.search(r"\b1\s*hour\s*ago\b", low) or "an hour ago" in low:
         return 1
+    if re.search(r"\ba\s+few\s+hours?\s+ago\b", low):
+        return 3
     return None
 
 
 def _parse_days_ago(low: str) -> int | None:
-    m = re.search(r"(\d+)\s*days?\s*ago", low)
+    m = re.search(r"(\d+)\s*(?:days?)\s*ago", low)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)\s*d\b\s*ago", low)
     if m:
         return int(m.group(1))
     if re.search(r"\b1\s*day\s*ago\b", low):
@@ -539,9 +635,9 @@ def _classify_linkedin_freshness(
     t = (posted_time or "").strip()
     if not t:
         return False, ""
+    line = re.sub(r"\s+", " ", t.split("\n")[0].strip())[:120]
     low = t.lower()
     week = str(window).lower() in ("week", "1w", "7d", "168h")
-    line = re.sub(r"\s+", " ", t.split("\n")[0].strip())[:120]
 
     if "month" in low:
         return False, ""
@@ -549,12 +645,18 @@ def _classify_linkedin_freshness(
     mw = re.search(r"(\d+)\s+weeks?", low)
     if mw and int(mw.group(1)) >= 1:
         return False, ""
+    mw2 = re.search(r"(\d+)\s*w\b\s*ago", low)
+    if mw2 and int(mw2.group(1)) >= 1:
+        return False, ""
     if "one week" in low or re.search(r"\b1\s*week\s*ago\b", low):
         return False, ""
 
     has_reposted = "reposted" in low
 
-    if "minute" in low:
+    if "just now" in low or "moments ago" in low:
+        return True, f"{_LINKEDIN_REPOST_FRESHNESS_PREFIX} {line}" if has_reposted else "Fresh"
+
+    if "minute" in low or re.search(r"\bmins?\b", low):
         return True, f"{_LINKEDIN_REPOST_FRESHNESS_PREFIX} {line}" if has_reposted else "Fresh"
 
     ho = _parse_hours_ago(low)
@@ -565,7 +667,7 @@ def _classify_linkedin_freshness(
             return True, f"{_LINKEDIN_REPOST_FRESHNESS_PREFIX} {line}"
         return True, "Fresh" if ho < 3 else line
 
-    if "hour" in low and ho is None:
+    if (re.search(r"\bhour", low) or re.search(r"\bhrs?\b", low)) and ho is None:
         if "an hour" in low or re.search(r"\b1\s*hour\b", low):
             if has_reposted:
                 return True, f"{_LINKEDIN_REPOST_FRESHNESS_PREFIX} {line}"
@@ -689,35 +791,181 @@ async def _extract_right_panel_detail(page: Any) -> dict[str, str]:
                 }
                 return '';
               }
+              function looksLikeRelativePostedLine(s) {
+                if (!s || s.length > 130) return false;
+                const l = s.toLowerCase();
+                if (l.includes('applicant')) return false;
+                if (l.includes('easy apply')) return false;
+                if (
+                  /\\d+\\s*(?:second|seconds|sec|secs)\\s*ago/i.test(s) ||
+                  /\\d+\\s*(?:minute|minutes|min|mins)\\s*ago/i.test(s) ||
+                  /\\d+\\s*(?:hour|hours|hr|hrs)\\s*ago/i.test(s) ||
+                  /\\d+\\s*(?:day|days)\\s*ago/i.test(s) ||
+                  /\\d+\\s*(?:week|weeks|wk)\\s*ago/i.test(s) ||
+                  /\\d+\\s*(?:month|months)\\s*ago/i.test(s) ||
+                  /\\d+\\s*d\\b\\s*ago/i.test(s) ||
+                  /\\d+\\s*h\\b\\s*ago/i.test(s) ||
+                  /\\d+\\s*m\\b\\s*ago/i.test(s)
+                ) return true;
+                if (/(?:^|\\b)(posted|reposted)\\b.*(ago|yesterday|today)/i.test(s)) return true;
+                if (/\\byesterday\\b/.test(l)) return true;
+                if (/\\bjust now\\b/.test(l) || /\\bmoments ago\\b/.test(l)) return true;
+                if (
+                  /\\breposted\\b/.test(l) &&
+                  (l.includes('ago') || l.includes('yesterday'))
+                ) return true;
+                if (l.includes('ago') && (
+                  /\\bhours?\\b/.test(l) || /\\bhrs?\\b/.test(l) || /\\bhr\\b/.test(l) ||
+                  /\\bdays?\\b/.test(l) || /\\bd\\b\\s*ago/.test(l) ||
+                  /\\bminutes?\\b/.test(l) || /\\bmins?\\b/.test(l) ||
+                  /\\bweeks?\\b/.test(l) || /\\bwk\\b/.test(l) ||
+                  /\\bmonths?\\b/.test(l)
+                )) return true;
+                return false;
+              }
+              function postedFromSelectors(scope) {
+                if (!scope) return '';
+                const singleSels = [
+                  '.jobs-unified-top-card__posted-date',
+                  '.jobs-unified-top-card__subtitle-secondary-grouping',
+                  '[class*="jobs-unified-top-card__posted"]',
+                  '[class*="posted-date"]'
+                ];
+                for (const sel of singleSels) {
+                  let el = null;
+                  try { el = scope.querySelector(sel); } catch (e) { el = null; }
+                  if (!el) continue;
+                  let txt = (el.innerText || el.textContent || '').trim()
+                    .replace(/\\s+/g, ' ');
+                  if (!txt || txt.length > 160) continue;
+                  if (looksLikeRelativePostedLine(txt)) return txt;
+                }
+                let bestT = '';
+                let bestSc = -1;
+                function consider(txt) {
+                  if (!txt) return;
+                  const t = String(txt).trim().replace(/\\s+/g, ' ');
+                  if (!t || t.length > 160 || !looksLikeRelativePostedLine(t)) return;
+                  const x = t.toLowerCase();
+                  let sc = 0;
+                  if (/^(posted|reposted)\\s/i.test(t)) sc += 80;
+                  if (x.includes('reposted')) sc += 35;
+                  if (x.includes('ago')) sc += 25;
+                  if (t.length <= 64) sc += 15;
+                  if (sc > bestSc) { bestSc = sc; bestT = t; }
+                }
+                let nodes = [];
+                try {
+                  nodes = Array.from(scope.querySelectorAll('time[datetime]'));
+                } catch (e) { nodes = []; }
+                for (const el of nodes) consider(el.innerText || el.textContent);
+                try {
+                  nodes = Array.from(scope.querySelectorAll(
+                    '[class*="job-details-jobs-unified-top-card"] span.tvm__text--low-emphasis, ' +
+                    '.jobs-unified-top-card span.tvm__text--low-emphasis'
+                  ));
+                } catch (e) { nodes = []; }
+                for (const el of nodes) consider(el.innerText || el.textContent);
+                return bestT;
+              }
               const top = document.querySelector(
                 '.jobs-unified-top-card, [class*="jobs-details-top-card"], ' +
                 'section[class*="job-details-jobs-unified-top-card"]'
               );
-              const root = top || document.querySelector('.jobs-details__main') ||
+              const topAlt = top || document.querySelector(
+                '[class*="job-details-jobs-unified-top-card__container"]'
+              );
+              const topCard = top || topAlt;
+              const root = topCard || document.querySelector('.jobs-details__main') ||
                 document.querySelector('.jobs-search__job-details') || document.body;
               const blob = (root && root.innerText) ? root.innerText : '';
-              const topOnly = (top && top.innerText) ? top.innerText : blob;
-              const lines = blob.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
-              let posted = '';
-              for (const line of lines) {
-                const l = line.toLowerCase();
-                if (l.includes('applicant')) continue;
-                if (l.includes('ago') || (l.includes('reposted') &&
-                    (l.includes('day') || l.includes('hour') || l.includes('minute')))) {
+              const topOnly = (topCard && topCard.innerText) ? topCard.innerText : blob;
+              const detailsRoot = document.querySelector(
+                '.jobs-details__main, .jobs-search__job-details, ' +
+                '[class*="jobs-details-two-pane"]'
+              );
+              let posted = postedFromSelectors(topCard);
+              if (!posted && topCard && topCard.parentElement) {
+                posted = postedFromSelectors(topCard.parentElement);
+              }
+              if (!posted) {
+                const lines = topOnly.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+                let best = '';
+                let bestScore = -1;
+                for (const line of lines) {
+                  if (!looksLikeRelativePostedLine(line)) continue;
+                  const l = line.toLowerCase();
+                  let score = 0;
+                  if (/^(posted|reposted)\\s/i.test(line)) score += 100;
+                  if (l.includes('reposted')) score += 40;
+                  if (l.includes('ago')) score += 30;
+                  if (line.length <= 72) score += 12;
+                  if (l.includes('promoted')) score -= 20;
+                  if (score > bestScore) { bestScore = score; best = line; }
+                }
+                posted = best;
+              }
+              if (!posted && detailsRoot) {
+                posted = postedFromSelectors(detailsRoot);
+              }
+              if (!posted) {
+                const lines = blob.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+                for (const line of lines) {
+                  if (!looksLikeRelativePostedLine(line)) continue;
+                  const l = line.toLowerCase();
+                  if (l.includes('applicant')) continue;
                   posted = line;
                   break;
                 }
               }
               const applicants = extractApplicantCount(topOnly);
               let applyType = 'unknown';
-              const btn = document.querySelector(
-                'button.jobs-apply-button, button[data-test-id="job-apply-button"], ' +
-                'button.jobs-apply-button--top-card'
-              );
-              if (btn) {
-                const bt = (btn.innerText || '').toLowerCase();
-                if (bt.includes('easy apply')) applyType = 'easy_apply';
-                else if (bt.includes('apply')) applyType = 'external';
+              const applyRoots = [];
+              if (topCard) applyRoots.push(topCard);
+              applyRoots.push(document.body);
+              const btnSels = [
+                'button.jobs-apply-button',
+                'button[data-test-id="job-apply-button"]',
+                'button.jobs-apply-button--top-card',
+                'a.jobs-apply-button',
+                '[data-live-test-job-apply-button]',
+                'button[class*="jobs-apply"]',
+                'a[class*="jobs-apply"]'
+              ];
+              outerApply:
+              for (const root of applyRoots) {
+                if (!root) continue;
+                for (const sel of btnSels) {
+                  for (const btn of root.querySelectorAll(sel)) {
+                    const bt = (btn.innerText || '').trim().toLowerCase();
+                    const al = (btn.getAttribute('aria-label') || '').toLowerCase();
+                    const bag = al + ' ' + bt;
+                    if (bag.includes('easy apply')) {
+                      applyType = 'easy_apply';
+                      break outerApply;
+                    }
+                  }
+                }
+              }
+              if (applyType === 'unknown') {
+                for (const root of applyRoots) {
+                  if (!root) continue;
+                  for (const sel of btnSels) {
+                    const btn = root.querySelector(sel);
+                    if (!btn) continue;
+                    const bt = (btn.innerText || '').trim().toLowerCase();
+                    const al = (btn.getAttribute('aria-label') || '').toLowerCase();
+                    if (al.includes('easy apply') || bt.includes('easy apply')) {
+                      applyType = 'easy_apply';
+                      break;
+                    }
+                    if (bt.includes('apply') && bt.length < 100) {
+                      applyType = 'external';
+                      break;
+                    }
+                  }
+                  if (applyType !== 'unknown') break;
+                }
               }
               const jobDescription = extractJobDescription();
               return {
@@ -843,6 +1091,57 @@ async def _click_job_legacy_search_list(
     return False
 
 
+async def _click_job_in_results_list(
+    page: Any,
+    job_id: str,
+    job_url: str,
+    list_title: str = "",
+    *,
+    list_dom_index: int | None = None,
+) -> bool:
+    """
+    ``/jobs/search-results/``: scoped ``list_dom_index`` + mouse click on row chrome.
+    Legacy: ``/jobs/view/`` links or title/Dismiss match.
+    """
+    if list_dom_index is not None and list_dom_index >= 0:
+        try:
+            await page.wait_for_timeout(400)
+            if await _linkedin_click_job_card_in_scroller_by_index(
+                page,
+                list_dom_index,
+                log_prefix="LinkedIn search-results row",
+            ):
+                return True
+            logger.debug(
+                "LinkedIn list_dom_index=%s scroller click missed (see info log)",
+                list_dom_index,
+            )
+        except Exception:
+            logger.debug("LinkedIn scroller index click failed", exc_info=True)
+    return await _click_job_legacy_search_list(page, job_id, job_url, list_title)
+
+
+async def _linkedin_return_to_search_results_list(
+    page: Any, list_page_url: str
+) -> None:
+    """After a row opens full ``/jobs/view/``, restore split search-results URL for the next row."""
+    u = page.url or ""
+    if "/jobs/view/" not in u.lower():
+        return
+    if "search-results" in u.lower():
+        return
+    logger.info("LinkedIn: returning to search-results after full job page")
+    try:
+        await page.goto(
+            list_page_url, wait_until="domcontentloaded", timeout=90_000
+        )
+        await _wait_after_navigation(page)
+    except Exception:
+        logger.warning(
+            "LinkedIn: goto back to search-results failed", exc_info=True
+        )
+
+
 async def _wait_right_panel_after_click(page: Any, prev_title: str) -> None:
     try:
         ttl = page.locator(
@@ -875,230 +1174,6 @@ async def _read_detail_panel_title(page: Any) -> str:
     except Exception:
         pass
     return ""
-
-
-async def _read_detail_panel_company_line(page: Any) -> str:
-    try:
-        s = await page.evaluate(
-            """() => {
-          const sels = [
-            '.jobs-unified-top-card__primary-description',
-            '.jobs-unified-top-card__subtitle',
-            '[class*="jobs-unified-top-card__subtitle"]',
-            '.jobs-details-top-card__company-info',
-          ];
-          for (const s of sels) {
-            const el = document.querySelector(s);
-            if (el) {
-              const t = (el.innerText || '').trim();
-              if (t) return t.split(/\\r?\\n/)[0];
-            }
-          }
-          return '';
-        }"""
-        )
-        return (s or "").strip() if isinstance(s, str) else ""
-    except Exception:
-        return ""
-
-
-def _pick_pending_for_detail_panel(
-    pending: list[dict[str, Any]], panel_title: str, company_hint: str
-) -> dict[str, Any] | None:
-    if not panel_title or not pending:
-        return None
-    c_norm = _norm_title_click(company_hint)
-    candidates = [
-        j
-        for j in pending
-        if _linkedin_dom_title_matches_list_title(
-            panel_title, str(j.get("title") or "")
-        )
-    ]
-    if not candidates:
-        return None
-    if len(candidates) == 1:
-        return candidates[0]
-    if c_norm:
-        for j in candidates:
-            jc = _norm_title_click(str(j.get("company") or ""))
-            if jc and (jc in c_norm or c_norm in jc or jc[:24] == c_norm[:24]):
-                return j
-    return candidates[0]
-
-
-async def _wait_search_results_url_jid_change(
-    page: Any, old_jid: str, *, timeout_ms: float = 8_000.0
-) -> str:
-    deadline = time.monotonic() + timeout_ms / 1000.0
-    while time.monotonic() < deadline:
-        jid = _linkedin_job_id_from_browser_location(page.url or "")
-        if jid and jid != (old_jid or ""):
-            return jid
-        await asyncio.sleep(0.1)
-    return _linkedin_job_id_from_browser_location(page.url or "") or ""
-
-
-async def _search_results_begin_keyboard_navigation(page: Any) -> None:
-    """
-    Move list focus to the first job using arrow keys (stable on ``/jobs/search-results/``).
-    Avoids DOM clicks on ``display: contents`` rows.
-    """
-    logger.info("LinkedIn search-results: keyboard — focus list, Home/Up, then Down")
-    try:
-        for sel in (
-            ".jobs-search-results-list",
-            "[class*='jobs-search-results-list']",
-            ".scaffold-layout__list",
-            "main",
-            "body",
-        ):
-            loc = page.locator(sel).first
-            if await loc.count() > 0:
-                await loc.click(timeout=8_000)
-                break
-    except Exception:
-        logger.debug("LinkedIn keyboard focus click failed", exc_info=True)
-    await page.wait_for_timeout(200)
-    for _ in range(16):
-        await page.keyboard.press("ArrowUp")
-        await page.wait_for_timeout(40)
-    await page.keyboard.press("Home")
-    await page.wait_for_timeout(120)
-    await page.keyboard.press("ArrowDown")
-    await page.wait_for_timeout(500)
-    if not _linkedin_job_id_from_browser_location(page.url or ""):
-        await page.keyboard.press("ArrowDown")
-        await page.wait_for_timeout(500)
-
-
-async def _collect_search_results_page_by_keyboard(
-    page: Any,
-    urls_new: list[dict[str, Any]],
-    *,
-    page_idx: int,
-    status_callback: Any,
-    app_cfg: dict[str, Any] | None,
-    collected: list[dict[str, Any]],
-    tc_reg: dict[tuple[str, str], dict[str, Any]],
-    li_window: str,
-    dedup_days: int,
-    include_reposts: bool,
-) -> int:
-    """
-    Walk the left list with ArrowDown; use ``currentJobId`` in the URL as ground truth.
-    Returns count of jobs that passed freshness for this page.
-    """
-    pending = list(urls_new)
-    freshness_pass_count = 0
-    max_steps = max(64, len(urls_new) + 28)
-    stuck = 0
-    prev_jid = _linkedin_job_id_from_browser_location(page.url or "")
-    prev_title = await _read_detail_panel_title(page)
-
-    for _step in range(max_steps):
-        if len(collected) >= LINKEDIN_TARGET_JOBS:
-            break
-        if not pending:
-            break
-
-        jid = _linkedin_job_id_from_browser_location(page.url or "") or prev_jid
-        await page.wait_for_timeout(350)
-        panel_title = await _read_detail_panel_title(page)
-        company_hint = await _read_detail_panel_company_line(page)
-        job = _pick_pending_for_detail_panel(pending, panel_title, company_hint)
-
-        if job and jid and not str(jid).isdigit():
-            for _ in range(30):
-                await asyncio.sleep(0.1)
-                jid = _linkedin_job_id_from_browser_location(page.url or "") or ""
-                if jid.isdigit():
-                    break
-
-        if job and jid.isdigit():
-            jurl = _linkedin_canonical_view_url(jid)
-            if await url_exists(jurl, dedup_days=dedup_days):
-                pending.remove(job)
-            else:
-                try:
-                    desc_loc = page.locator(
-                        ".jobs-description-content__text, .jobs-box__html-content, "
-                        "[class*='jobs-description-content']"
-                    ).first
-                    if await desc_loc.count() > 0:
-                        await desc_loc.scroll_into_view_if_needed(timeout=5_000)
-                        await page.wait_for_timeout(400)
-                except Exception:
-                    pass
-
-                detail = await _extract_right_panel_detail(page)
-                posted = str(detail.get("posted_time") or "").strip()
-                applicant_c = str(detail.get("applicant_count") or "").strip()
-                apply_t = str(detail.get("apply_type") or "unknown")
-
-                keep, freshness = await _linkedin_keep_and_freshness(
-                    posted,
-                    window=li_window,
-                    job_url=jurl,
-                    title=str(job.get("title") or ""),
-                    company=str(job.get("company") or ""),
-                    dedup_days=dedup_days,
-                )
-                row = {
-                    **job,
-                    "posted_time": posted,
-                    "applicant_count": applicant_c,
-                    "apply_type": apply_t,
-                    "freshness": freshness,
-                    "source": "linkedin",
-                    "job_description": str(detail.get("job_description") or "").strip(),
-                    "url": jurl,
-                    "job_id": jid,
-                }
-                pending.remove(job)
-                if keep:
-                    if not include_reposts and _linkedin_freshness_is_repost_label(
-                        freshness
-                    ):
-                        pass
-                    else:
-                        freshness_pass_count += 1
-                        filtered = _filter_linkedin_apply_preference([row], app_cfg)
-                        if filtered:
-                            out = filtered[0]
-                            out["freshness"] = freshness
-                            if not await _linkedin_try_title_company_dedup(
-                                out, tc_reg, status_callback
-                            ):
-                                collected.append(out)
-                await asyncio.sleep(random.uniform(0.4, 1.1))
-
-        old_jid = jid or ""
-        old_title = panel_title or prev_title
-        await page.keyboard.press("ArrowDown")
-        await page.wait_for_timeout(320)
-        new_jid = await _wait_search_results_url_jid_change(page, old_jid, timeout_ms=7_000)
-        new_title = await _read_detail_panel_title(page)
-        if (new_jid == old_jid or not new_jid) and new_title == old_title:
-            stuck += 1
-            if stuck >= 3:
-                logger.info(
-                    "LinkedIn keyboard: stopping row walk (no movement, stuck=%s)",
-                    stuck,
-                )
-                break
-        else:
-            stuck = 0
-        prev_jid = new_jid or old_jid
-        prev_title = new_title or old_title
-
-    if pending:
-        logger.warning(
-            "LinkedIn page %s: keyboard walk ended with %s jobs not matched in list",
-            page_idx,
-            len(pending),
-        )
-    return freshness_pass_count
 
 
 def _lower_blob(html: str) -> str:
@@ -1962,8 +2037,21 @@ async def _collect_jobs_for_combo(
         include_ea = bool((app_cfg or {}).get("linkedin_include_easy_apply"))
 
         sr_collect = "search-results" in (url or "").lower()
+        if sr_collect and urls_new:
+
+            def _dom_idx_sort(j: dict[str, Any]) -> int:
+                raw = j.get("list_dom_index")
+                try:
+                    if raw is None or str(raw).strip() == "":
+                        return 10_000
+                    return int(raw)
+                except ValueError:
+                    return 10_000
+
+            urls_new.sort(key=_dom_idx_sort)
+
         open_via = (
-            "keyboard (ArrowDown + currentJobId)"
+            "scoped list click (search-results) or job link"
             if sr_collect
             else "click list row → right panel"
         )
@@ -1984,33 +2072,30 @@ async def _collect_jobs_for_combo(
         include_reposts = bool((app_cfg or {}).get("linkedin_include_reposts"))
         freshness_pass_count = 0
 
-        if sr_collect and urls_new:
-            await page.wait_for_timeout(800)
-            await _search_results_begin_keyboard_navigation(page)
-            freshness_pass_count = await _collect_search_results_page_by_keyboard(
-                page,
-                urls_new,
-                page_idx=page_idx,
-                status_callback=status_callback,
-                app_cfg=app_cfg,
-                collected=collected,
-                tc_reg=tc_reg,
-                li_window=li_window,
-                dedup_days=dedup_days,
-                include_reposts=include_reposts,
-            )
-        elif sr_collect:
-            pass
-        else:
-            prev_title = await _read_detail_panel_title(page)
-            for job in urls_new:
+        list_page_url = (page.url or "").strip()
+        prev_title = await _read_detail_panel_title(page)
+
+        for job in urls_new:
+            try:
                 if len(collected) >= LINKEDIN_TARGET_JOBS:
                     break
                 jid = str(job.get("job_id") or "").strip()
                 jurl = str(job.get("url") or "").strip()
                 list_title = str(job.get("title") or "")
-                clicked = await _click_job_legacy_search_list(
-                    page, jid, jurl, list_title
+                raw_idx = job.get("list_dom_index")
+                list_dom_index: int | None = None
+                if raw_idx is not None and str(raw_idx).strip() != "":
+                    try:
+                        list_dom_index = int(raw_idx)
+                    except ValueError:
+                        list_dom_index = None
+
+                clicked = await _click_job_in_results_list(
+                    page,
+                    jid,
+                    jurl,
+                    list_title,
+                    list_dom_index=list_dom_index,
                 )
                 if not clicked:
                     logger.warning(
@@ -2052,6 +2137,7 @@ async def _collect_jobs_for_combo(
                 posted = str(detail.get("posted_time") or "").strip()
                 applicant_c = str(detail.get("applicant_count") or "").strip()
                 apply_t = str(detail.get("apply_type") or "unknown")
+                apply_merged = _linkedin_merge_list_and_panel_apply_type(job, apply_t)
 
                 keep, freshness = await _linkedin_keep_and_freshness(
                     posted,
@@ -2065,14 +2151,17 @@ async def _collect_jobs_for_combo(
                     **job,
                     "posted_time": posted,
                     "applicant_count": applicant_c,
-                    "apply_type": apply_t,
+                    "apply_type": apply_merged,
                     "freshness": freshness,
                     "source": "linkedin",
                     "job_description": str(detail.get("job_description") or "").strip(),
                 }
                 if not keep:
                     continue
-                if not include_reposts and _linkedin_freshness_is_repost_label(freshness):
+                if not include_reposts and (
+                    _linkedin_freshness_is_repost_label(freshness)
+                    or "reposted" in (posted or "").lower()
+                ):
                     continue
 
                 freshness_pass_count += 1
@@ -2084,6 +2173,9 @@ async def _collect_jobs_for_combo(
                 if await _linkedin_try_title_company_dedup(out, tc_reg, status_callback):
                     continue
                 collected.append(out)
+            finally:
+                if sr_collect:
+                    await _linkedin_return_to_search_results_list(page, list_page_url)
 
         if len(urls_new) > 0 and freshness_pass_count == 0:
             consecutive_stale_pages += 1
@@ -2196,8 +2288,8 @@ async def scrape_linkedin(
     """
     Navigate each role×location: parse the job list HTML for titles/companies and pre-filters,
     then open each candidate and read the right panel (posted time, applicants, apply type).
-    On ``/jobs/search-results/`` the list is driven with keyboard (ArrowDown) and ``currentJobId``
-    in the URL; legacy ``/jobs/search/`` still uses list clicks. Filters by freshness afterward.
+    On ``/jobs/search-results/`` rows use scoped ``list_dom_index`` + trusted ``mouse.click``;
+    legacy ``/jobs/search/`` uses ``/jobs/view/`` links where present. Filters by freshness afterward.
     Uses linkedin_email / linkedin_password from app_cfg when set (dashboard) to sign in.
     """
     await _ensure_linkedin_session(page, app_cfg, status_callback)
