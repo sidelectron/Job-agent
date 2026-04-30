@@ -59,11 +59,11 @@ def _row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
         "jobright_password": str(row["jobright_password"])
         if "jobright_password" in keys
         else "",
-        "linkedin_include_easy_apply": bool(row["linkedin_include_easy_apply"])
-        if "linkedin_include_easy_apply" in keys
-        else bool(row["linkedin_easy_apply_only"])
-        if "linkedin_easy_apply_only" in keys
-        else False,
+        "linkedin_include_easy_apply": (
+            bool(row["linkedin_include_easy_apply"])
+            if "linkedin_include_easy_apply" in keys
+            else bool(DEFAULT_CONFIG.get("linkedin_include_easy_apply", False))
+        ),
         "linkedin_posted_past_week": bool(row["linkedin_posted_past_week"])
         if "linkedin_posted_past_week" in keys
         else False,

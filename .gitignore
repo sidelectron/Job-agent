@@ -8,6 +8,7 @@ __pycache__/
 venv/
 output/*.xlsx
 !output/.gitkeep
+output_contact_finder/
 *.pyc
 *.egg-info/
 dist/

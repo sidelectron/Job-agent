@@ -15,11 +15,16 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from agents.browser_mgr import playwright_browser_session
 from agents.base import EmitFn
 from db_jobs import linkedin_url_for_title_company, url_exists
-from db_paths import normalize_linkedin_employment_types
+from db_paths import DEFAULT_CONFIG, normalize_linkedin_employment_types
 from parsers.job_description import clip_plain_description
 from parsers.linkedin_parser import discover_selectors, parse_linkedin_jobs
 
 logger = logging.getLogger(__name__)
+
+
+def _linkedin_cfg(app_cfg: dict[str, Any] | None) -> dict[str, Any]:
+    """Defaults + saved config so filters (Easy Apply, reposts, TPR) work when ``app_cfg`` is None."""
+    return {**DEFAULT_CONFIG, **(app_cfg or {})}
 
 
 def _linkedin_playwright_disconnect(exc: BaseException) -> bool:
@@ -304,7 +309,11 @@ def combined_linkedin_search_query(
     jt = _effective_linkedin_jt_codes(role, employment_types)
     use_prefix = "I" not in jt
     prefix = _experience_prefix(experience) if use_prefix else ""
-    window = "past week" if bool((app_cfg or {}).get("linkedin_posted_past_week")) else "past 24 hours"
+    window = (
+        "past week"
+        if bool(_linkedin_cfg(app_cfg).get("linkedin_posted_past_week"))
+        else "past 24 hours"
+    )
     return f"{prefix}{role} posted in the {window} in {location}".strip()
 
 
@@ -359,7 +368,7 @@ def _search_url(
         f"geoId={geo_id}" if geo_id else f"location={quote_plus((location or '').strip())}"
     )
     # f_TPR: r86400 = last 24 hours, r604800 = last week (LinkedIn filter)
-    tpr = "r604800" if bool((app_cfg or {}).get("linkedin_posted_past_week")) else "r86400"
+    tpr = "r604800" if bool(_linkedin_cfg(app_cfg).get("linkedin_posted_past_week")) else "r86400"
     parts = [
         f"keywords={k}",
         loc_part,
@@ -499,9 +508,7 @@ def _filter_linkedin_apply_preference(
     Used twice: (1) before clicking — from list-card badge/footer only (parser);
     (2) after the right panel — from the Apply button.
     """
-    if not app_cfg:
-        return jobs
-    if bool(app_cfg.get("linkedin_include_easy_apply")):
+    if bool(_linkedin_cfg(app_cfg).get("linkedin_include_easy_apply")):
         return jobs
     return [
         j
@@ -1854,8 +1861,9 @@ async def _collect_jobs_for_combo(
     app_cfg: dict[str, Any] | None,
     title_company_registry: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    dedup_days = max(1, int((app_cfg or {}).get("dedup_days") or 7))
-    li_window = "week" if bool((app_cfg or {}).get("linkedin_posted_past_week")) else "24h"
+    cfg = _linkedin_cfg(app_cfg)
+    dedup_days = max(1, int(cfg.get("dedup_days") or 7))
+    li_window = "week" if bool(cfg.get("linkedin_posted_past_week")) else "24h"
     tc_reg: dict[tuple[str, str], dict[str, Any]] = (
         title_company_registry if title_company_registry is not None else {}
     )
@@ -2034,7 +2042,7 @@ async def _collect_jobs_for_combo(
         before_left_filter = len(urls_new)
         urls_new = _filter_linkedin_apply_preference(urls_new, app_cfg)
         skipped_left_easy_apply = before_left_filter - len(urls_new)
-        include_ea = bool((app_cfg or {}).get("linkedin_include_easy_apply"))
+        include_ea = bool(cfg.get("linkedin_include_easy_apply"))
 
         sr_collect = "search-results" in (url or "").lower()
         if sr_collect and urls_new:
@@ -2069,7 +2077,7 @@ async def _collect_jobs_for_combo(
         parts.append(f"run total {before_run_total} jobs kept so far")
         await _notify_status(status_callback, " — ".join(parts) + ".")
 
-        include_reposts = bool((app_cfg or {}).get("linkedin_include_reposts"))
+        include_reposts = bool(cfg.get("linkedin_include_reposts"))
         freshness_pass_count = 0
 
         list_page_url = (page.url or "").strip()
@@ -2305,7 +2313,7 @@ async def scrape_linkedin(
     if combos:
         li_age = (
             "past week (7 days)"
-            if bool((app_cfg or {}).get("linkedin_posted_past_week"))
+            if bool(_linkedin_cfg(app_cfg).get("linkedin_posted_past_week"))
             else "last 24 hours only"
         )
         await _notify_status(
